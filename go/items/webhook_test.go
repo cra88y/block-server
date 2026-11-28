@@ -240,15 +240,13 @@ func TestLogCriticalAlertEmitsServerErrorTelemetry(t *testing.T) {
 	var entries []capturedLogEntry
 	logger := &captureLogger{entries: &entries}
 
-	// 1. User ID resolved from context
 	ctxUser := context.WithValue(context.Background(), runtime.RUNTIME_CTX_USER_ID, "ctx-uid-1")
 	LogCriticalAlert(ctxUser, logger, "Commit failed", errors.New("db lock"), map[string]interface{}{"match_id": "m1"})
 
-	// 2. User ID resolved from additionalFields["userID"] (Apple S2S webhook path)
 	LogCriticalAlert(context.Background(), logger, "IAP grant failed", errors.New("occ"), map[string]interface{}{"userID": "webhook-uid-2"})
 
-	// 3. System fallback when no user context is provided
-	LogCriticalAlert(context.Background(), logger, "Startup failed", nil, nil)
+	// Passing nil ctx exercises boot/unauthenticated critical alert paths without panicking.
+	LogCriticalAlert(nil, logger, "Startup failed", nil, nil)
 
 	telemetryCount := 0
 	var gotUsers, gotMsgs []string

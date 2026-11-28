@@ -37,12 +37,17 @@ func ParseUint32Safely(value string, logger runtime.Logger) (uint32, error) {
 	return uint32(result), nil
 }
 
+func resolveContextUserID(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	uid, _ := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	return uid
+}
+
 // LogWithUser logs with user_id from ctx injected — keeps every request line queryable by user.
 func LogWithUser(ctx context.Context, logger runtime.Logger, level, message string, fields map[string]interface{}) {
-	userID := ""
-	if uid, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string); ok {
-		userID = uid
-	}
+	userID := resolveContextUserID(ctx)
 
 	if userID != "" {
 		if fields == nil {
@@ -105,12 +110,7 @@ func LogCriticalAlert(ctx context.Context, logger runtime.Logger, msg string, er
 		"reason":  "critical_alert",
 	}
 
-	userID := ""
-	if ctx != nil {
-		if uid, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string); ok && uid != "" {
-			userID = uid
-		}
-	}
+	userID := resolveContextUserID(ctx)
 
 	for k, v := range additionalFields {
 		logFields[k] = v

@@ -424,10 +424,8 @@ func CommitPendingWrites(ctx context.Context, nk runtime.NakamaModule, logger ru
 
 	_, walletResults, err := nk.MultiUpdate(ctx, nil, pending.StorageWrites, nil, pending.WalletUpdates, true)
 	if err != nil {
-		LogError(ctx, logger, "MultiUpdate commit failed", err)
-		EmitServerTelemetry(logger, "system", "server_error", map[string]interface{}{
-			"message": "MultiUpdate commit failed: " + err.Error(),
-			"reason":  "multi_update_failure",
+		LogCriticalAlert(ctx, logger, "MultiUpdate commit failed", err, map[string]interface{}{
+			"reason": "multi_update_failure",
 		})
 		return fmt.Errorf("atomic commit failed: %w", err)
 	}
