@@ -96,20 +96,46 @@ func LogWarn(ctx context.Context, logger runtime.Logger, message string) {
 	LogWithUser(ctx, logger, "warn", message, nil)
 }
 
-// LogCriticalAlert wraps the Nakama logger to inject a specific JSON field that triggers high-priority downstream alerting pipelines (e.g. Vector to Discord).
+// LogCriticalAlert logs an operational error AND emits a server_error telemetry_event so Vector routes it to Discord and R2.
 // Use this ONLY when a physical invariant of the system is breached (e.g. data discard, transaction failure, startup parse failure).
 func LogCriticalAlert(ctx context.Context, logger runtime.Logger, msg string, err error, additionalFields map[string]interface{}) {
-	fields := make(map[string]interface{})
-	if additionalFields != nil {
-		for k, v := range additionalFields {
-			fields[k] = v
+	logFields := make(map[string]interface{})
+	telemetryPayload := map[string]interface{}{
+		"message": msg,
+		"reason":  "critical_alert",
+	}
+
+	userID := ""
+	if ctx != nil {
+		if uid, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string); ok && uid != "" {
+			userID = uid
 		}
 	}
-	if err != nil {
-		fields["error"] = err.Error()
+
+	for k, v := range additionalFields {
+		logFields[k] = v
+		if k == "userID" {
+			if userID == "" {
+				if uid, ok := v.(string); ok && uid != "" {
+					userID = uid
+				}
+			}
+			continue
+		}
+		telemetryPayload[k] = v
 	}
-	fields["_alert_critical"] = true
-	LogWithUser(ctx, logger, "error", msg, fields)
+	if userID == "" {
+		userID = "system"
+	}
+
+	if err != nil {
+		logFields["error"] = err.Error()
+		telemetryPayload["error"] = err.Error()
+		telemetryPayload["message"] = msg + ": " + err.Error()
+	}
+
+	LogWithUser(ctx, logger, "error", msg, logFields)
+	EmitServerTelemetry(logger, userID, "server_error", telemetryPayload)
 }
 
 func LogDebug(ctx context.Context, logger runtime.Logger, message string) {

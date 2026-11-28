@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
@@ -198,5 +199,77 @@ func TestHandleAppleS2SWebhookSecurityAndRefund(t *testing.T) {
 	}
 	if revokedUser != "user-123" || revokedTx != "orig-tx-999" {
 		t.Fatalf("unexpected revoke args: user=%q tx=%q", revokedUser, revokedTx)
+	}
+}
+
+type capturedLogEntry struct {
+	level  string
+	msg    string
+	fields map[string]interface{}
+}
+
+type captureLogger struct {
+	fields  map[string]interface{}
+	entries *[]capturedLogEntry
+}
+
+func (l *captureLogger) cloneWith(extra map[string]interface{}) *captureLogger {
+	merged := make(map[string]interface{}, len(l.fields)+len(extra))
+	for k, v := range l.fields {
+		merged[k] = v
+	}
+	for k, v := range extra {
+		merged[k] = v
+	}
+	return &captureLogger{fields: merged, entries: l.entries}
+}
+
+func (l *captureLogger) record(level, msg string) {
+	*l.entries = append(*l.entries, capturedLogEntry{level: level, msg: msg, fields: l.fields})
+}
+
+func (l *captureLogger) Debug(msg string, _ ...interface{})               { l.record("debug", msg) }
+func (l *captureLogger) Info(msg string, _ ...interface{})                { l.record("info", msg) }
+func (l *captureLogger) Warn(msg string, _ ...interface{})                { l.record("warn", msg) }
+func (l *captureLogger) Error(msg string, _ ...interface{})               { l.record("error", msg) }
+func (l *captureLogger) WithField(k string, v interface{}) runtime.Logger { return l.cloneWith(map[string]interface{}{k: v}) }
+func (l *captureLogger) WithFields(f map[string]interface{}) runtime.Logger { return l.cloneWith(f) }
+func (l *captureLogger) Fields() map[string]interface{}                   { return l.fields }
+
+func TestLogCriticalAlertEmitsServerErrorTelemetry(t *testing.T) {
+	var entries []capturedLogEntry
+	logger := &captureLogger{entries: &entries}
+
+	// 1. User ID resolved from context
+	ctxUser := context.WithValue(context.Background(), runtime.RUNTIME_CTX_USER_ID, "ctx-uid-1")
+	LogCriticalAlert(ctxUser, logger, "Commit failed", errors.New("db lock"), map[string]interface{}{"match_id": "m1"})
+
+	// 2. User ID resolved from additionalFields["userID"] (Apple S2S webhook path)
+	LogCriticalAlert(context.Background(), logger, "IAP grant failed", errors.New("occ"), map[string]interface{}{"userID": "webhook-uid-2"})
+
+	// 3. System fallback when no user context is provided
+	LogCriticalAlert(context.Background(), logger, "Startup failed", nil, nil)
+
+	telemetryCount := 0
+	var gotUsers, gotMsgs []string
+	for _, e := range entries {
+		if e.level == "info" && e.msg == "telemetry_event" {
+			telemetryCount++
+			if e.fields["event_type"] != "server_error" {
+				t.Fatalf("expected server_error event_type, got %v", e.fields["event_type"])
+			}
+			gotUsers = append(gotUsers, e.fields["user_id"].(string))
+			gotMsgs = append(gotMsgs, e.fields["payload"].(string))
+		}
+	}
+
+	if telemetryCount != 3 {
+		t.Fatalf("expected 3 telemetry_event emissions, got %d", telemetryCount)
+	}
+	if gotUsers[0] != "ctx-uid-1" || gotUsers[1] != "webhook-uid-2" || gotUsers[2] != "system" {
+		t.Fatalf("unexpected user_id resolution order: %v", gotUsers)
+	}
+	if !strings.Contains(gotMsgs[0], `"message":"Commit failed: db lock"`) || !strings.Contains(gotMsgs[2], `"message":"Startup failed"`) {
+		t.Fatalf("unexpected telemetry payloads: %v", gotMsgs)
 	}
 }
