@@ -7,6 +7,10 @@ type = "docker_logs"
 include_labels = ["com.docker.compose.service=nakama"]
 auto_partial_merge = true
 
+[sources.vector_metrics]
+type = "internal_metrics"
+scrape_interval_secs = 15
+
 [transforms.filter_telemetry]
 type = "filter"
 inputs = ["docker_logs"]
@@ -16,16 +20,26 @@ condition = 'contains(string!(.message), "telemetry_event")'
 type = "remap"
 inputs = ["filter_telemetry"]
 source = '''
-  parsed = parse_json!(.message)
+  parsed, err = parse_json(.message)
+  if err != null || !is_object(parsed) {
+    abort
+  }
+  if parsed.msg != "telemetry_event" {
+    abort
+  }
   
   .event_type = parsed.event_type
   .timestamp = parsed.timestamp
   .user_id = parsed.user_id
-  .clock_skewed = parsed.clock_skewed ?? false
+  if is_boolean(parsed.clock_skewed) {
+    .clock_skewed = parsed.clock_skewed
+  } else {
+    .clock_skewed = false
+  }
   
   # payload can be a native JSON object (via json.RawMessage) or a stringified JSON string
   if is_string(parsed.payload) {
-    .payload = parse_json(string!(parsed.payload)) ?? {}
+    .payload = parse_json(parsed.payload) ?? {}
   } else if is_object(parsed.payload) {
     .payload = parsed.payload
   } else {
@@ -73,6 +87,7 @@ condition = 'includes(["crash", "non_fatal_error", "server_error", "iap_purchase
 [transforms.throttle_discord]
 type = "throttle"
 inputs = ["filter_discord_alerts"]
+key_field = "{{ event_type }}"
 threshold = 10
 window_secs = 60
 
@@ -80,7 +95,7 @@ window_secs = 60
 type = "remap"
 inputs = ["throttle_discord"]
 source = '''
-  event = to_string!(.event_type)
+  event = string(.event_type) ?? "unknown"
   title_str = event
   color_int = 4999756 # surface0 (#4c4f69)
   
@@ -118,18 +133,18 @@ source = '''
   }
   
   if length(msg) > 800 {
-    msg = slice!(msg, 0, 800) + " ...[trunc]"
+    msg = slice(msg, 0, 800) + " ...[trunc]"
   }
   
   breadcrumbs = array(.payload.breadcrumbs) ?? []
   trc = "none"
   if length(breadcrumbs) > 0 {
-    trc = join!(breadcrumbs, " > ")
+    trc = join(breadcrumbs, " > ") ?? "unprintable"
   }
 
   stack = string(.payload.stack_trace) ?? string(.payload.diagnostic_trace) ?? ""
   if length(stack) > 800 {
-    stack = slice!(stack, 0, 800) + " ...[trunc]"
+    stack = slice(stack, 0, 800) + " ...[trunc]"
   }
   
   # Build a dense, uniform code block
@@ -144,7 +159,7 @@ source = '''
   }
   
   if length(body) > 3900 {
-    body = slice!(body, 0, 3900) + "\n...[trunc]"
+    body = slice(body, 0, 3900) + "\n...[trunc]"
   }
   
   embed = {
@@ -171,8 +186,77 @@ codec = "json"
 [sinks.discord_webhook.framing]
 method = "newline_delimited"
 
+[sinks.discord_webhook.request]
+concurrency = 1
+rate_limit_num = 4
+rate_limit_duration_secs = 2
+retry_attempts = 5
+
 [sinks.discord_webhook.request.headers]
 Content-Type = "application/json"
 
 [sinks.discord_webhook.batch]
 max_events = 1
+
+[sinks.prom_exporter]
+type = "prometheus_exporter"
+inputs = ["vector_metrics"]
+address = "0.0.0.0:9598"
+
+[[tests]]
+name = "routes_client_crash_to_discord"
+
+[[tests.inputs]]
+insert_at = "filter_telemetry"
+type = "log"
+[tests.inputs.log_fields]
+message = '{"level":"info","msg":"telemetry_event","event_type":"crash","timestamp":1795904249.561,"user_id":"user-1","clock_skewed":false,"payload":{"message":"Manual Pipeline E2E Verification","platform":"Windows","app_version":"1.0","context_game_state":"DebugConsole","current_overlay":"None","breadcrumbs":["Boot","DebugConsole"]}}'
+
+[[tests.outputs]]
+extract_from = "format_discord"
+[[tests.outputs.conditions]]
+type = "vrl"
+source = '''
+  assert_eq!(.embeds[0].title, "` ftl :: crash `")
+  assert!(contains(string!(.embeds[0].description), "Manual Pipeline E2E Verification"))
+  assert!(contains(string!(.embeds[0].description), "Boot > DebugConsole"))
+'''
+
+[[tests]]
+name = "parses_server_error_with_string_payload_and_missing_clock_skewed"
+
+[[tests.inputs]]
+insert_at = "filter_telemetry"
+type = "log"
+[tests.inputs.log_fields]
+message = '{"level":"info","msg":"telemetry_event","event_type":"server_error","timestamp":1795904249.561,"user_id":"system","payload":"{\"message\":\"Commit failed\",\"reason\":\"critical_alert\"}"}'
+
+[[tests.outputs]]
+extract_from = "parse_json"
+[[tests.outputs.conditions]]
+type = "vrl"
+source = '''
+  assert_eq!(.event_type, "server_error")
+  assert_eq!(.clock_skewed, false)
+  assert_eq!(.payload.message, "Commit failed")
+'''
+
+[[tests.outputs]]
+extract_from = "format_discord"
+[[tests.outputs.conditions]]
+type = "vrl"
+source = '''
+  assert_eq!(.embeds[0].title, "` ftl :: server_error `")
+  assert!(contains(string!(.embeds[0].description), "Commit failed"))
+'''
+
+[[tests]]
+name = "drops_non_telemetry_warn_logs_cleanly"
+no_outputs_from = ["parse_json"]
+
+[[tests.inputs]]
+insert_at = "filter_telemetry"
+type = "log"
+[tests.inputs.log_fields]
+level = "warn"
+message = "Failed to process telemetry_event payload"
