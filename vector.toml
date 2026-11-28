@@ -133,7 +133,7 @@ source = '''
   }
   
   if length(msg) > 800 {
-    msg = slice(msg, 0, 800) + " ...[trunc]"
+    msg = slice!(msg, 0, 800) + " ...[trunc]"
   }
   
   breadcrumbs = array(.payload.breadcrumbs) ?? []
@@ -144,7 +144,7 @@ source = '''
 
   stack = string(.payload.stack_trace) ?? string(.payload.diagnostic_trace) ?? ""
   if length(stack) > 800 {
-    stack = slice(stack, 0, 800) + " ...[trunc]"
+    stack = slice!(stack, 0, 800) + " ...[trunc]"
   }
   
   # Build a dense, uniform code block
@@ -159,7 +159,7 @@ source = '''
   }
   
   if length(body) > 3900 {
-    body = slice(body, 0, 3900) + "\n...[trunc]"
+    body = slice!(body, 0, 3900) + "\n...[trunc]"
   }
   
   embed = {
