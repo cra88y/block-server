@@ -10,6 +10,8 @@ services:
       - POSTGRES_PASSWORD=${DB_PASS}
     volumes:
       - block_db_data:/var/lib/postgresql/data
+      # pg_dump target for the daily scheduled task; static files, so it can be archived with containers running.
+      - block_db_dumps:/dumps
     restart: unless-stopped
     healthcheck:
       test: [ "CMD", "pg_isready", "-U", "${DB_USER}", "-d", "${DB_NAME}" ]
@@ -65,5 +67,6 @@ services:
       start_period: 15s
 volumes:
   block_db_data:
+  block_db_dumps:
   vector_data:
 
