@@ -28,6 +28,24 @@ type fakeNakama struct {
 	preMultiUpdate    func(f *fakeNakama)
 }
 
+func seedJSON(nk *fakeNakama, userID, collection, key string, v interface{}) {
+	b, _ := json.Marshal(v)
+	nk.storage[storageMapKey(userID, collection, key)] = &api.StorageObject{
+		Collection: collection, Key: key, UserId: userID, Value: string(b), Version: "v1",
+	}
+}
+
+func readJSON(t *testing.T, nk *fakeNakama, userID, collection, key string, v interface{}) {
+	t.Helper()
+	obj := nk.storage[storageMapKey(userID, collection, key)]
+	if obj == nil {
+		t.Fatalf("missing %s/%s", collection, key)
+	}
+	if err := json.Unmarshal([]byte(obj.Value), v); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newFakeNakama() *fakeNakama {
 	return &fakeNakama{
 		storage:      make(map[string]*api.StorageObject),
@@ -247,7 +265,7 @@ func TestRpcValidateIAPReceiptDeterminism(t *testing.T) {
 	nk.accounts[userID] = &api.Account{User: &api.User{Id: userID, Metadata: `{}`}}
 	ctx := context.WithValue(context.Background(), runtime.RUNTIME_CTX_USER_ID, userID)
 
-	// 1. Revoked existing grant must return ErrInvalidInput (Rejected), never ErrInternalError (infinite retry).
+	// 1. Revoked existing grant finishes the transaction (ErrIAPRejected), never ErrInternalError (infinite retry).
 	revokedJSON, _ := json.Marshal(IAPPurchaseGrant{
 		OriginalTransactionId: "orig-revoked",
 		ProductId:             "gems_1",
@@ -269,11 +287,11 @@ func TestRpcValidateIAPReceiptDeterminism(t *testing.T) {
 		TransactionId:         "tx-1",
 		OriginalTransactionId: "orig-revoked",
 	})
-	if _, err := RpcValidateIAPReceipt(ctx, &stubLogger{}, nil, nk, string(payloadRevoked)); err != errors.ErrInvalidInput {
-		t.Fatalf("expected ErrInvalidInput for revoked grant, got %v", err)
+	if _, err := RpcValidateIAPReceipt(ctx, &stubLogger{}, nil, nk, string(payloadRevoked)); err != errors.ErrIAPRejected {
+		t.Fatalf("expected ErrIAPRejected for revoked grant, got %v", err)
 	}
 
-	// 2. Mismatched appAccountToken must reject deterministically.
+	// 2. Mismatched appAccountToken must keep the transaction: it may be another account's purchase on this device.
 	payloadMismatch, _ := json.Marshal(ValidateIAPPayload{
 		ProductID:             "gems_1",
 		JwsRepresentation:     makeTestReceiptJWS("22222222-2222-4222-8222-222222222222", "orig-other"),
@@ -284,7 +302,7 @@ func TestRpcValidateIAPReceiptDeterminism(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput for appAccountToken mismatch, got %v", err)
 	}
 
-	// 3. Refunded receipt flagged by Apple must reject cleanly.
+	// 3. Refunded receipt flagged by Apple finishes the transaction.
 	nk.appleValidateResp = &api.ValidatePurchaseResponse{
 		ValidatedPurchases: []*api.ValidatedPurchase{{
 			ProductId:     "gems_1",
@@ -298,8 +316,8 @@ func TestRpcValidateIAPReceiptDeterminism(t *testing.T) {
 		TransactionId:         "tx-3",
 		OriginalTransactionId: "orig-refund-apple",
 	})
-	if _, err := RpcValidateIAPReceipt(ctx, &stubLogger{}, nil, nk, string(payloadRefund)); err != errors.ErrInvalidInput {
-		t.Fatalf("expected ErrInvalidInput for Apple refunded purchase, got %v", err)
+	if _, err := RpcValidateIAPReceipt(ctx, &stubLogger{}, nil, nk, string(payloadRefund)); err != errors.ErrIAPRejected {
+		t.Fatalf("expected ErrIAPRejected for Apple refunded purchase, got %v", err)
 	}
 
 	// 4. Freeze gate (ENABLE_IAP=false for non-admin) must return retryable code 14.
@@ -465,14 +483,7 @@ func TestRpcOpenLootboxCreditsDuplicatesAndRejectsCompileErrors(t *testing.T) {
 
 	// Second check: unowned item drop triggers CompileWrites; storage error must abort RPC.
 	nk.storage[storageMapKey(userID, storageCollectionInventory, storageKeyBackground)].Value = `{"items":[]}`
-	lb2Bytes, _ := json.Marshal(Lootbox{ID: "lb-err-2", Tier: "test_dup_tier", Opened: false})
-	nk.storage[storageMapKey(userID, storageCollectionLootboxes, "lb-err-2")] = &api.StorageObject{
-		Collection: storageCollectionLootboxes,
-		Key:        "lb-err-2",
-		UserId:     userID,
-		Value:      string(lb2Bytes),
-		Version:    "v1",
-	}
+	seedJSON(nk, userID, storageCollectionLootboxes, "lb-err-2", Lootbox{ID: "lb-err-2", Tier: "test_dup_tier", Opened: false})
 	// Let getOwnedItemsForLootbox pass once, then fail inside mutator.CompileWrites.
 	nk.readErrAfter[storageCollectionInventory+"|"+storageKeyBackground] = 1
 	if _, err := RpcOpenLootbox(ctx, &stubLogger{}, nil, nk, `{"id":"lb-err-2"}`); err != errors.ErrInternalError {
@@ -480,7 +491,7 @@ func TestRpcOpenLootboxCreditsDuplicatesAndRejectsCompileErrors(t *testing.T) {
 	}
 }
 
-func TestRpcReportRoundResultPreservesDailyJourneyOnReadError(t *testing.T) {
+func TestRpcReportRoundResultFailsClosedOnDailyJourneyReadError(t *testing.T) {
 	nk := newFakeNakama()
 	userID := "user-rr-1"
 	nk.accounts[userID] = &api.Account{
@@ -489,36 +500,46 @@ func TestRpcReportRoundResultPreservesDailyJourneyOnReadError(t *testing.T) {
 	}
 	ctx := context.WithValue(context.Background(), runtime.RUNTIME_CTX_USER_ID, userID)
 
-	activeBytes, _ := json.Marshal(ActiveMatch{
-		MatchID:   "m-rr-1",
-		StartTime: time.Now().Add(-30 * time.Second).UnixMilli(),
-	})
-	djOriginal := DailyJourney{ExchangesLeft: 5, RoundTokens: 2}
-	djBytes, _ := json.Marshal(djOriginal)
-	nk.storage[storageMapKey(userID, storageCollectionActiveMatch, storageKeyCurrentMatch)] = &api.StorageObject{
-		Collection: storageCollectionActiveMatch,
-		Key:        storageKeyCurrentMatch,
-		UserId:     userID,
-		Value:      string(activeBytes),
-		Version:    "v1",
-	}
-	nk.storage[storageMapKey(userID, storageCollectionProgression, ProgressionKeyDailyJourney)] = &api.StorageObject{
-		Collection: storageCollectionProgression,
-		Key:        ProgressionKeyDailyJourney,
-		UserId:     userID,
-		Value:      string(djBytes),
-		Version:    "v1",
-	}
+	activeMatch := ActiveMatch{MatchID: "m-rr-1", StartTime: time.Now().Add(-30 * time.Second).UnixMilli()}
+	seedJSON(nk, userID, storageCollectionActiveMatch, storageKeyCurrentMatch, activeMatch)
+	seedJSON(nk, userID, storageCollectionProgression, ProgressionKeyDailyJourney, DailyJourney{ExchangesLeft: 5, RoundTokens: 2})
 	nk.readErrAfter[storageCollectionProgression+"|"+ProgressionKeyDailyJourney] = 0
 
 	payload := `{"match_id":"m-rr-1","round_number":1,"survived":true,"duration_ms":20000,"score":100,"pieces_placed":10}`
-	if _, err := RpcReportRoundResult(ctx, &stubLogger{}, nil, nk, payload); err != nil {
-		t.Fatalf("expected RpcReportRoundResult to survive DailyJourney read error, got %v", err)
+	if _, err := RpcReportRoundResult(ctx, &stubLogger{}, nil, nk, payload); err == nil {
+		t.Fatal("expected a retryable error: recording the round would claim a grant the balance never received")
 	}
 	var after DailyJourney
-	_ = json.Unmarshal([]byte(nk.storage[storageMapKey(userID, storageCollectionProgression, ProgressionKeyDailyJourney)].Value), &after)
-	if after.ExchangesLeft != 5 {
-		t.Fatalf("expected DailyJourney.ExchangesLeft=5 preserved on djErr, got %d", after.ExchangesLeft)
+	readJSON(t, nk, userID, storageCollectionProgression, ProgressionKeyDailyJourney, &after)
+	if after.ExchangesLeft != 5 || after.RoundTokens != 2 {
+		t.Fatalf("expected DailyJourney untouched on read error, got %+v", after)
+	}
+	var match ActiveMatch
+	readJSON(t, nk, userID, storageCollectionActiveMatch, storageKeyCurrentMatch, &match)
+	if len(match.Rounds) != 0 {
+		t.Fatalf("expected round left unrecorded so a retry can bank it, got %+v", match)
+	}
+}
+
+func TestRpcReportRoundResultAppliesDailyResetBeforeBanking(t *testing.T) {
+	nk := newFakeNakama()
+	userID := "user-rr-2"
+	nk.accounts[userID] = &api.Account{User: &api.User{Id: userID, Metadata: `{}`}, Wallet: `{}`}
+	ctx := context.WithValue(context.Background(), runtime.RUNTIME_CTX_USER_ID, userID)
+
+	yesterday := time.Now().UTC().Add(-36 * time.Hour).Unix()
+	seedJSON(nk, userID, storageCollectionActiveMatch, storageKeyCurrentMatch, ActiveMatch{MatchID: "m-rr-2", StartTime: time.Now().Add(-30 * time.Second).UnixMilli()})
+	seedJSON(nk, userID, storageCollectionProgression, ProgressionKeyDailyJourney, DailyJourney{ExchangesLeft: 0, RoundTokens: 5, ResetUnix: yesterday})
+
+	payload := `{"match_id":"m-rr-2","round_number":1,"survived":true,"duration_ms":20000}`
+	if _, err := RpcReportRoundResult(ctx, &stubLogger{}, nil, nk, payload); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var after DailyJourney
+	readJSON(t, nk, userID, storageCollectionProgression, ProgressionKeyDailyJourney, &after)
+	grant := GetEconomyConfig().TokensPerSoloRound
+	if after.RoundTokens != grant || after.ExchangesLeft != GetEconomyConfig().TokenExchangesPerDay || after.ResetUnix <= yesterday {
+		t.Fatalf("expected yesterday's exhausted state reset before banking %d tokens, got %+v", grant, after)
 	}
 }
 

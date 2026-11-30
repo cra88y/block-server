@@ -70,14 +70,25 @@ const (
 )
 
 type ActiveMatch struct {
-	MatchID      string        `json:"match_id"`
-	StartTime    int64         `json:"start_time"`
-	OpponentID   string        `json:"opponent_id,omitempty"`
-	ClassID      *uint32       `json:"class_id,omitempty"`
-	PetID        *uint32       `json:"pet_id,omitempty"`
-	TokensBanked int           `json:"tokens_banked"`
-	Rounds       []RoundRecord `json:"rounds,omitempty"`
-	Version      string        `json:"-"`
+	MatchID    string        `json:"match_id"`
+	StartTime  int64         `json:"start_time"`
+	OpponentID string        `json:"opponent_id,omitempty"`
+	ClassID    *uint32       `json:"class_id,omitempty"`
+	PetID      *uint32       `json:"pet_id,omitempty"`
+	Rounds     []RoundRecord `json:"rounds,omitempty"`
+	// Written in the same commit as the match rewards. The lock is kept rather than deleted so a round report
+	// still in flight at submit banks instead of vanishing; the next notify_match_start overwrites it.
+	SettledAt int64  `json:"settled_at,omitempty"`
+	Version   string `json:"-"`
+}
+
+// Derived rather than stored, so the banked total can never disagree with the rounds that earned it.
+func (m *ActiveMatch) tokensBanked() int {
+	total := 0
+	for _, r := range m.Rounds {
+		total += r.TokensGranted
+	}
+	return total
 }
 
 // MatchResultRecord stores a player's claimed result for consensus
@@ -303,9 +314,9 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 
 	activeMatch, err := validateActiveMatch(ctx, nk, logger, userID, req.MatchID)
 	if err != nil {
-		roundsPlayed := req.RoundsWon + req.RoundsLost
-		if err == errors.ErrMatchTooShort && (roundsPlayed >= 1 || req.OpponentForfeited) && activeMatch != nil {
-			logger.Info("Match %s: duration short but %d round(s) completed (or forfeit) — proceeding", req.MatchID, roundsPlayed)
+		// Waiver evidence must be server-recorded: client RoundsWon/RoundsLost are self-reported, and a solo match has no opponent to forfeit.
+		if err == errors.ErrMatchTooShort && activeMatch != nil && (len(activeMatch.Rounds) >= 1 || (req.OpponentForfeited && activeMatch.OpponentID != "")) {
+			logger.Info("Match %s: duration short but %d server-recorded round(s) (or 1v1 forfeit) — proceeding", req.MatchID, len(activeMatch.Rounds))
 		} else if err == errors.ErrMatchTooShort {
 			logger.Warn("Match too short for user %s: %v", userID, err)
 			errorPayload := notify.NewRewardPayload("match")
@@ -346,7 +357,6 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 	}
 
 	req.MatchDurationSec = clampMatchDurationSec(activeMatch, req.MatchDurationSec, time.Now().UnixMilli())
-	validateRounds(ctx, nk, &req, userID, logger, activeMatch)
 
 	// Consensus check (unified path: solo short-circuits in resolveMatchConsensus)
 	oppRecord, consensusResult, err := resolveMatchConsensus(ctx, nk, logger, userID, activeMatch, &req)
@@ -713,6 +723,12 @@ func validateActiveMatch(ctx context.Context, nk runtime.NakamaModule, logger ru
 		return nil, errors.ErrMatchIDMismatch
 	}
 
+	// Checked before the duration gates: a settled match is neither too short nor stale, and the stale path
+	// would wrongly notify the opponent. Returned with the match so report_round_result can bank late rounds.
+	if activeMatch.SettledAt > 0 {
+		return activeMatch, errors.ErrMatchSettled
+	}
+
 	if time.Now().UnixMilli()-activeMatch.StartTime < minMatchDurationMs {
 		// Return the activeMatch alongside the error so the caller can apply semantic override.
 		// If the caller has round records proving meaningful play, it may proceed despite short duration.
@@ -832,6 +848,14 @@ func resolveMatchConsensus(ctx context.Context, nk runtime.NakamaModule, logger 
 
 	// Terminal state: match already resolved
 	if settlement.Status == ConsensusResultOk || settlement.Status == ConsensusResultResolved || settlement.Status == ConsensusResultForfeitWin {
+		// The caller produced this verdict on an attempt whose reward commit failed (a committed attempt settles
+		// the lock, and validateActiveMatch refuses a settled match), so replay it instead of downgrading.
+		if settlement.Status == ConsensusResultOk && settlement.SubmitterB != nil && settlement.SubmitterB.UserID == userID {
+			return &settlement.SubmitterA, ConsensusResultOk, nil
+		}
+		if settlement.Status == ConsensusResultForfeitWin && settlement.WinnerID == userID {
+			return nil, ConsensusResultForfeitWin, nil
+		}
 		opp := &settlement.SubmitterA
 		if settlement.SubmitterA.UserID == userID && settlement.SubmitterB != nil {
 			opp = settlement.SubmitterB
@@ -963,31 +987,12 @@ func processMatchRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 	result.Progression = &notify.ProgressionDelta{}
 
 	// --- Daily Journey ---
-	var dj DailyJourney
-	var djVersion string
-	djObjects, err := nk.StorageRead(ctx, []*runtime.StorageRead{
-		{
-			Collection: storageCollectionProgression,
-			Key:        ProgressionKeyDailyJourney,
-			UserID:     userID,
-		},
-	})
-	nowUTC := time.Now().UTC()
-	midnightUTC := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
-	if err == nil && len(djObjects) > 0 {
-		if err := json.Unmarshal([]byte(djObjects[0].Value), &dj); err == nil {
-			djVersion = djObjects[0].Version
-		}
-	} else {
-		dj = DailyJourney{
-			DailyMatches:       0,
-			DailyWarmupClaimed: false,
-			ResetUnix:          midnightUTC.Unix(),
-		}
+	// A failed read aborts rather than continuing with a zero-value journey that the commit would write back.
+	dj, djObj, err := getDailyJourneyState(ctx, logger, nk)
+	if err != nil {
+		return nil, err
 	}
-
-	// Reset if reset_unix is before today's midnight
-	CheckAndResetDailyJourney(&dj)
+	djVersion := storageVersionOrCreate(djObj)
 
 	// Increment daily match count
 	dj.DailyMatches++
@@ -1045,33 +1050,11 @@ func processMatchRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 		}
 	}
 
-	// If report_round_result banked tokens this match, preTokens already reflects them.
-	// Skip computeTokensEarned to avoid double-grant. Fallback runs if no records exist.
-	tokensBanked := 0
-	if activeMatch != nil {
-		tokensBanked = activeMatch.TokensBanked
-	}
-
-	var tokensEarned int
-	var postTokens int64
-	if tokensBanked > 0 {
-		postTokens = preTokens
-		logger.Info("Match %s: %d tokens pre-banked, skipping delta (audit_confirmed)", req.MatchID, tokensBanked)
-	} else {
-		// Fallback: no round records — network failure, legacy client, or pre-Phase2 solo.
-		tokensEarned = computeTokensEarned(req, isSolo, cfg)
-		if preExchanges <= 0 {
-			tokensEarned = 0
-		}
-		postTokens = preTokens + int64(tokensEarned)
-		if tokensEarned > 0 {
-			logger.Info("Match %s: no round records, granting %d tokens (audit_unconfirmed)", req.MatchID, tokensEarned)
-		}
-	}
-
+	// Tokens are banked only by report_round_result against server-recorded rounds, so preTokens already
+	// holds this match's grant; submit never mints tokens from client claims.
 	// Token -> Lootbox Exchange Loop
 	thresh := int64(cfg.TokenExchangeThresh)
-	finalTokens := postTokens
+	finalTokens := preTokens
 	finalExchanges := preExchanges
 	exchangesMade := 0
 
@@ -1114,22 +1097,37 @@ func processMatchRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 		PermissionWrite: 0,
 	})
 
-	// --- Phase 2: Atomic commit (XP + tokens + exchange + lootbox) ---
+	if activeMatch != nil {
+		settled := *activeMatch
+		settled.SettledAt = time.Now().UnixMilli()
+		settledBytes, err := json.Marshal(settled)
+		if err != nil {
+			return nil, errors.ErrMarshal
+		}
+		pending.AddStorageWrite(&runtime.StorageWrite{
+			Collection:      storageCollectionActiveMatch,
+			Key:             storageKeyCurrentMatch,
+			UserID:          userID,
+			Value:           string(settledBytes),
+			Version:         activeMatch.Version, // a round banked since our read fails the commit instead of being dropped
+			PermissionRead:  0,
+			PermissionWrite: 0,
+		})
+	}
+
+	// --- Phase 2: Atomic commit (XP + tokens + exchange + lootbox + settled lock) ---
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
 		logger.Error("Match result commit failed: %v", err)
 		return nil, errors.ErrMatchRewardCommit
 	}
 
-	// StorageDelete cannot go in MultiUpdate; runs after commit.
-	clearActiveMatch(ctx, nk, logger, userID)
-
 	// --- Metadata: derived from final state — no second AccountGetId ---
 	// RoundTokens always reflects the real wallet balance. The client detects
 	// exchange via ExchangesMade > 0 and computes the animation path locally.
 
-	effectiveEarned := tokensEarned
-	if tokensBanked > 0 {
-		effectiveEarned = tokensBanked
+	effectiveEarned := 0
+	if activeMatch != nil {
+		effectiveEarned = activeMatch.tokensBanked()
 	}
 	result.Meta = &notify.RewardMeta{
 		DailyMatches:    notify.IntPtr(dj.DailyMatches),
@@ -1323,138 +1321,6 @@ func GetEconomyConfig() *EconomyConfig {
 		}
 	}
 	return economyConfig
-}
-
-// maxRoundsPerMatch is a hard server-side ceiling on round counts.
-// No legitimate match format has more rounds than this; guards against inflated
-// token claims when the Rounds array is absent (legacy client or empty payload).
-const maxRoundsPerMatch = 99
-
-// computeTokensEarned returns half-token units earned for this match.
-// Pure function: no I/O. 1 full token = 2 units, 0.5 token = 1 unit.
-//
-// Token schedule: only rounds 1..TokenRoundCap earn tokens (e.g. first 3 rounds).
-// When req.Rounds is present (normal path), each round's RoundNumber gates eligibility.
-// When req.Rounds is absent (legacy/solo fallback), counts are used with the cap as a ceiling.
-//
-// Two security caps are always applied:
-//  1. Relative cap: earned can't exceed a clean sweep (all-wins at TokensPerRoundWin rate).
-//  2. Absolute cap: earned can't exceed maxRoundsPerMatch * TokensPerRoundWin regardless
-//     of the Rounds array — closes the empty-array inflation attack.
-func computeTokensEarned(req *MatchResultRequest, isSolo bool, cfg *EconomyConfig) int {
-	var earned int
-
-	if len(req.Rounds) > 0 {
-		// Preferred path: iterate round history, honour cap by RoundNumber.
-		for _, r := range req.Rounds {
-			if r.RoundNumber < 1 || r.RoundNumber > cfg.TokenRoundCap {
-				continue // rounds outside the earning window contribute nothing
-			}
-			if !r.Survived {
-				continue // died — no tokens
-			}
-			if isSolo {
-				earned += cfg.TokensPerSoloRound
-			} else if r.PlayerWon {
-				earned += cfg.TokensPerRoundWin
-			} else {
-				earned += cfg.TokensPerRoundLoss
-			}
-		}
-	} else {
-		// Fallback: no round detail — cap eligible rounds at TokenRoundCap.
-		won := req.RoundsWon
-		lost := req.RoundsLost
-		if won+lost > cfg.TokenRoundCap {
-			// Trim excess rounds proportionally (won-first to be conservative).
-			excess := (won + lost) - cfg.TokenRoundCap
-			if lost >= excess {
-				lost -= excess
-			} else {
-				excess -= lost
-				lost = 0
-				won -= excess
-				if won < 0 {
-					won = 0
-				}
-			}
-		}
-		if isSolo {
-			earned = won * cfg.TokensPerSoloRound
-		} else {
-			earned = won*cfg.TokensPerRoundWin + lost*cfg.TokensPerRoundLoss
-		}
-	}
-
-	// Relative cap: can't exceed a clean sweep of TokenRoundCap rounds at win rate.
-	if sweepMax := cfg.TokenRoundCap * cfg.TokensPerRoundWin; earned > sweepMax {
-		earned = sweepMax
-	}
-	// Absolute cap: independent of request data — closes empty-Rounds inflation.
-	if absMax := maxRoundsPerMatch * cfg.TokensPerRoundWin; earned > absMax {
-		earned = absMax
-	}
-	return earned
-}
-
-// validateRounds checks round history plausibility and self-heals count mismatches.
-// Also performs a cross-stream audit: compares the client's self-report against server
-// RoundRecord objects written by report_round_result. Discrepancies are warn-only —
-// no rewards are withheld in this pass.
-func validateRounds(ctx context.Context, nk runtime.NakamaModule, req *MatchResultRequest, userID string, logger runtime.Logger, activeMatch *ActiveMatch) {
-	if len(req.Rounds) == 0 {
-		return // Legacy client or solo fallback — skip silently
-	}
-	derivedWon, derivedLost := 0, 0
-	for _, r := range req.Rounds {
-		if r.PlayerWon {
-			derivedWon++
-		} else {
-			derivedLost++
-		}
-		if r.DurationMs < 5000 {
-			logger.Warn("[match_result] Suspiciously short round %d: %dms (match %s)",
-				r.RoundNumber, r.DurationMs, req.MatchID)
-		}
-	}
-
-	// Cross-stream audit: compare client self-report against server RoundRecord objects.
-	if activeMatch != nil {
-		recordMap := make(map[int]RoundRecord, len(activeMatch.Rounds))
-		for _, rec := range activeMatch.Rounds {
-			recordMap[rec.RoundNumber] = rec
-		}
-		for _, r := range req.Rounds {
-			rec, exists := recordMap[r.RoundNumber]
-			if !exists {
-				logger.Warn("[audit] Round %d in client report has no server record (match %s user %s) — possible fabrication",
-					r.RoundNumber, req.MatchID, userID)
-				continue
-			}
-			if rec.PlayerWon != r.PlayerWon {
-				logger.Warn("[audit] STREAM_CONFLICT round %d: server record PlayerWon=%v, client claims PlayerWon=%v (match %s user %s)",
-					r.RoundNumber, rec.PlayerWon, r.PlayerWon, req.MatchID, userID)
-			}
-			const durationDeltaMs = int64(3000) // ±3s tolerance for clock drift
-			if r.DurationMs > 0 && rec.DurationMs > 0 {
-				delta := r.DurationMs - rec.DurationMs
-				if delta < 0 {
-					delta = -delta
-				}
-				if delta > durationDeltaMs {
-					logger.Warn("[audit] Duration delta round %d: server=%dms client=%dms delta=%dms (match %s user %s)",
-						r.RoundNumber, rec.DurationMs, r.DurationMs, delta, req.MatchID, userID)
-				}
-			}
-		}
-	}
-
-	if derivedWon != req.RoundsWon || derivedLost != req.RoundsLost {
-		logger.Warn("[match_result] Round count mismatch: claimed %d/%d, derived %d/%d (match %s) — correcting from Rounds array",
-			req.RoundsWon, req.RoundsLost, derivedWon, derivedLost, req.MatchID)
-		req.RoundsWon = derivedWon
-		req.RoundsLost = derivedLost
-	}
 }
 
 // TODO move lootbox stuff out of here?

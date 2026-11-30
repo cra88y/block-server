@@ -621,26 +621,27 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	var req ValidateIAPPayload
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		logger.Error("[IAP] Failed to unmarshal payload: %v", err)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, "", "malformed_request", errors.ErrInvalidInput)
 	}
 	if req.ProductID == "" || req.JwsRepresentation == "" {
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "malformed_request", errors.ErrInvalidInput)
 	}
 
 	logPrefix := fmt.Sprintf("[IAP] tx=%s origTx=%s actor=%s product=%s",
 		req.TransactionId, req.OriginalTransactionId, ResolveAnalyticsUID(userID), req.ProductID)
 
-	// Verify StoreKit 2 appAccountToken binding before hitting Apple or mutating Nakama's purchase table,
-	// ensuring cross-account / deleted-account receipts return deterministic ErrInvalidInput.
+	// Verify StoreKit 2 appAccountToken binding before hitting Apple or mutating Nakama's purchase table.
+	// A mismatch keeps the transaction: StoreKit's queue belongs to the Apple ID, so another account signed
+	// in on this device must not finish (and forfeit) the buyer's purchase.
 	parts := strings.Split(req.JwsRepresentation, ".")
 	if len(parts) != 3 {
 		logger.Error("%s Malformed JWS format", logPrefix)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "malformed_jws", errors.ErrInvalidInput)
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
 	if err != nil {
 		logger.Error("%s Failed to base64 decode JWS payload: %v", logPrefix, err)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "malformed_jws", errors.ErrInvalidInput)
 	}
 
 	var providerPayload struct {
@@ -649,35 +650,31 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	}
 	if err := json.Unmarshal(payloadBytes, &providerPayload); err != nil {
 		logger.Error("%s Failed to decode Apple provider payload: %v", logPrefix, err)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "malformed_jws", errors.ErrInvalidInput)
 	}
 	if providerPayload.AppAccountToken == "" || !strings.EqualFold(providerPayload.AppAccountToken, userID) {
 		LogCriticalAlert(ctx, logger, fmt.Sprintf("%s CRITICAL: Identity Binding failure!", logPrefix), nil, map[string]interface{}{
 			"appAccountToken": providerPayload.AppAccountToken,
 			"userID":          userID,
 		})
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "binding_mismatch", errors.ErrInvalidInput)
 	}
 
 	if !isIAPEnabledForUser(ctx, nk, userID) {
 		logger.Warn("%s Purchase blocked: IAP freeze active", logPrefix)
-		EmitServerTelemetry(logger, userID, "iap_rejected", map[string]interface{}{
-			"product_id": req.ProductID,
-			"reason":     "gate_closed",
-		})
 		// Retryable unavailable code (14 -> HTTP 503) so clients preserve StoreKit transactions during freezes.
-		return "", runtime.NewError("iap temporarily disabled", 14)
+		return "", rejectIAP(logger, userID, req.ProductID, "gate_closed", runtime.NewError("iap temporarily disabled", 14))
 	}
 
 	resp, err := nk.PurchaseValidateApple(ctx, userID, req.JwsRepresentation, true, os.Getenv("IAP_APPLE_SHARED_SECRET"))
 	if err != nil {
 		logger.Error("%s Apple validation failed: %v", logPrefix, err)
-		return "", errors.ErrInternalError
+		return "", rejectIAP(logger, userID, req.ProductID, "apple_error", errors.ErrInternalError)
 	}
 
 	if len(resp.ValidatedPurchases) == 0 {
 		logger.Warn("%s No validated purchases in Apple response", logPrefix)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "apple_invalid", errors.ErrInvalidInput)
 	}
 
 	var purchase *api.ValidatedPurchase
@@ -689,7 +686,7 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	}
 	if purchase == nil {
 		logger.Warn("%s Product not found in Apple response", logPrefix)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "product_mismatch", errors.ErrInvalidInput)
 	}
 
 	verifiedOrigTxId := providerPayload.OriginalTransactionId
@@ -701,13 +698,12 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	}
 	if verifiedOrigTxId == "" {
 		logger.Error("%s CRITICAL: No transaction identifiers found in Apple payload", logPrefix)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "missing_transaction_id", errors.ErrInvalidInput)
 	}
 
 	// Absolute idempotency: check prior grant status before attempting an OCC insert lock.
 	// - "validated": already granted; short-circuit with success so StoreKit finishes cleanly.
-	// - "revoked": refunded/clawed back; return deterministic ErrInvalidInput (Rejected) so client finishes cleanly
-	//   instead of failing the Version:"*" insert lock in an infinite TransientError retry storm.
+	// - "revoked": refunded/clawed back; ErrIAPRejected so the client finishes instead of retrying forever.
 	if respStr, retErr, handled := checkExistingIAPGrant(ctx, nk, logger, userID, verifiedOrigTxId, logPrefix); handled {
 		return respStr, retErr
 	}
@@ -716,7 +712,7 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	// AsTime().IsZero() is false for Unix epoch 1970; we must test Seconds > 0 to detect real revocations.
 	if purchase.RefundTime != nil && purchase.RefundTime.Seconds > 0 {
 		logger.Warn("%s Refunded — skipping grant", logPrefix)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "refunded", errors.ErrIAPRejected)
 	}
 
 	var product *IAPProduct
@@ -728,7 +724,7 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	}
 	if product == nil || !product.Active() {
 		logger.Error("%s Unknown or disabled product", logPrefix)
-		return "", errors.ErrInvalidInput
+		return "", rejectIAP(logger, userID, req.ProductID, "product_unavailable", errors.ErrInvalidInput)
 	}
 
 	// Atomic multi-resource commit: wallet balance, inventory mutations, and grant record
@@ -798,7 +794,8 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		return "", errors.ErrInternalError
 	}
 
-	// Emit telemetry for IAP purchase
+	// TestFlight and App Review buy through Apple's sandbox against this same server; revenue models exclude
+	// environment = "sandbox" so test purchases never count as income.
 	EmitServerTelemetry(logger, userID, "iap_purchase", map[string]interface{}{
 		"currency":     "usd",
 		"amount":       float64(product.USDCents) / 100.0,
@@ -806,6 +803,7 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		"sink":         "wallet",
 		"product_id":   req.ProductID,
 		"gems_granted": product.Gems,
+		"environment":  strings.ToLower(purchase.Environment.String()),
 	})
 
 	// 10. Send CodeReward notification
@@ -956,6 +954,17 @@ func getNextRotationTime() int64 {
 
 // ── Purchase audit & idempotency helpers ─────────────────────────────────────
 
+// Every non-grant outcome is a server event: the client keeps most of these transactions and retries them on
+// every sweep, so a purchase stuck for a permanent reason is visible only here.
+func rejectIAP(logger runtime.Logger, userID, productID, reason string, err error) error {
+	EmitServerTelemetry(logger, userID, "iap_rejected", map[string]interface{}{
+		"product_id": productID,
+		"reason":     reason,
+		"finished":   err == errors.ErrIAPRejected,
+	})
+	return err
+}
+
 // checkExistingIAPGrant replays an already committed validated or revoked IAP grant cleanly.
 func checkExistingIAPGrant(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger, userID, origTxID, logPrefix string) (string, error, bool) {
 	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
@@ -978,7 +987,7 @@ func checkExistingIAPGrant(ctx context.Context, nk runtime.NakamaModule, logger 
 		return `{"success":true}`, nil, true
 	case IAPStatusRevoked:
 		logger.Warn("%s Grant already revoked — returning deterministic rejection", logPrefix)
-		return "", errors.ErrInvalidInput, true
+		return "", errors.ErrIAPRejected, true
 	default:
 		return "", nil, false
 	}

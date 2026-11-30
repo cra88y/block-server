@@ -61,17 +61,12 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 		return "", errors.ErrInvalidInput
 	}
 
-	// Reject rounds that are too short to be legitimate gameplay.
-	const minRoundDurationMs = 15000 // 15 seconds
-	if req.DurationMs > 0 && req.DurationMs < minRoundDurationMs {
-		logger.Info("Round %d too short (%dms) for user %s — tokens set to 0",
-			req.RoundNumber, req.DurationMs, userID)
-		// Still record the round for cross-validation, but don't bank tokens
-		req.Survived = false
-	}
-
-	// ErrMatchTooShort is acceptable here — a round can complete before minMatchDurationMs.
+	// ErrMatchTooShort is acceptable here — a round can complete before minMatchDurationMs. A settled match
+	// still accepts a report that was in flight at submit; its tokens exchange at the next match end.
 	activeMatch, err := validateActiveMatch(ctx, nk, logger, userID, req.MatchID)
+	if err == errors.ErrMatchSettled && time.Now().UnixMilli()-activeMatch.SettledAt <= lateRoundReportWindowMs {
+		err = nil
+	}
 	if err != nil && err != errors.ErrMatchTooShort {
 		logger.Warn("Session validation failed for user %s: %v", userID, err)
 		return "", err
@@ -87,6 +82,21 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 				userID, req.MatchID, req.RoundNumber, round.TokensGranted)
 			return marshalRoundResponse(ctx, nk, logger, userID, round.TokensGranted, false)
 		}
+	}
+
+	// Only survived rounds can earn, so only they are gated; gating deaths would flood the signal with honest play.
+	// The round is still recorded (idempotency key) but banks nothing. Emitted at the attempt, not after commit:
+	// this is a detection signal, so analytics can alert on a rising rate without blocking anyone.
+	if nowMs := time.Now().UnixMilli(); req.Survived && !roundDurationPlausible(activeMatch, req.DurationMs, nowMs) {
+		EmitServerTelemetry(logger, userID, "round_rejected", map[string]interface{}{
+			"reason":             "implausible_duration",
+			"match_id":           req.MatchID,
+			"round_number":       req.RoundNumber,
+			"client_duration_ms": req.DurationMs,
+			"server_elapsed_ms":  nowMs - activeMatch.StartTime,
+			"is_solo":            activeMatch.OpponentID == "",
+		})
+		req.Survived = false
 	}
 
 	cfg := GetEconomyConfig()
@@ -109,20 +119,17 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 		}
 	}
 
-	// Grant 0 if daily exchanges are exhausted.
 	var dj DailyJourney
 	var djObj *api.StorageObject
-	var djErr error
-
 	if tokensGranted > 0 {
-		dj, djObj, djErr = getDailyJourneyState(ctx, logger, nk)
-		if djErr == nil {
-			if dj.ExchangesLeft <= 0 {
-				tokensGranted = 0
-				logger.Info("User %s has no exchanges left — round %d grants 0 tokens", userID, req.RoundNumber)
-			}
-		} else {
-			logger.Warn("Could not read daily journey: %v", djErr)
+		// Fail the RPC rather than record a grant the balance never received: the round stays unrecorded,
+		// so the retry can still bank it.
+		if dj, djObj, err = getDailyJourneyState(ctx, logger, nk); err != nil {
+			return "", err
+		}
+		if dj.ExchangesLeft <= 0 {
+			tokensGranted = 0
+			logger.Info("User %s has no exchanges left — round %d grants 0 tokens", userID, req.RoundNumber)
 		}
 	}
 
@@ -139,7 +146,6 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 	}
 
 	activeMatch.Rounds = append(activeMatch.Rounds, record)
-	activeMatch.TokensBanked += tokensGranted
 
 	activeMatchBytes, err := json.Marshal(activeMatch)
 	if err != nil {
@@ -156,21 +162,16 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 		PermissionRead:  0,
 		PermissionWrite: 0,
 	})
-	if tokensGranted > 0 && djErr == nil {
+	if tokensGranted > 0 {
 		dj.RoundTokens += tokensGranted
 		djBytes, _ := json.Marshal(dj)
-
-		version := ""
-		if djObj != nil {
-			version = djObj.GetVersion()
-		}
 
 		pending.AddStorageWrite(&runtime.StorageWrite{
 			Collection:      storageCollectionProgression,
 			Key:             ProgressionKeyDailyJourney,
 			UserID:          userID,
 			Value:           string(djBytes),
-			Version:         version,
+			Version:         storageVersionOrCreate(djObj),
 			PermissionRead:  2,
 			PermissionWrite: 0,
 		})
@@ -188,6 +189,31 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 		tokensGranted, ResolveAnalyticsUID(userID), req.MatchID, req.RoundNumber, req.PlayerWon, isSolo)
 
 	return marshalRoundResponse(ctx, nk, logger, userID, tokensGranted, true)
+}
+
+const (
+	minRoundDurationMs = 15000
+	// Absorbs notify_match_start arriving late (fire-and-forget on the client), so StartTime trails real play.
+	matchStartLagToleranceMs = 5000
+	// Several times the client's 8s round-report timeout (which includes the SDK retry), and short enough that
+	// a settled match can't be reopened for reports later.
+	lateRoundReportWindowMs = 30000
+)
+
+// Client DurationMs alone is forgeable (omit it or send 0), so the server wall clock must also cover every
+// token-earning round banked so far. Cumulative, so delayed or retried reports never penalize honest players:
+// arriving late only adds elapsed time. Zero-token rounds (deaths, capped rounds) don't raise the bar.
+func roundDurationPlausible(activeMatch *ActiveMatch, clientDurationMs int64, nowMs int64) bool {
+	if clientDurationMs < minRoundDurationMs {
+		return false
+	}
+	earningRounds := int64(1)
+	for _, r := range activeMatch.Rounds {
+		if r.TokensGranted > 0 {
+			earningRounds++
+		}
+	}
+	return nowMs-activeMatch.StartTime >= earningRounds*minRoundDurationMs-matchStartLagToleranceMs
 }
 
 // Reads current token state and builds the response for both new and replayed grants.

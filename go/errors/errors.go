@@ -38,6 +38,9 @@ var (
 	ErrNoInputAllowed          = runtime.NewError("no input allowed", CodeInvalidArg)
 	ErrNoUserIdFound           = runtime.NewError("no user ID in context", CodeInvalidArg)
 	ErrInvalidInput            = runtime.NewError("invalid request", CodeInvalidArg)
+	// The only error that tells the client to finish a StoreKit transaction without a grant; every other
+	// failure keeps it for the sweep. Reserve it for verdicts no retry, account or catalog change can reverse.
+	ErrIAPRejected             = runtime.NewError("iap_rejected", CodeInvalidArg)
 	ErrNotOwned                = runtime.NewError("item not owned", CodeInvalidArg)
 	ErrInvalidItemID           = runtime.NewError("invalid item ID", CodeInvalidArg)
 	ErrItemNotFound            = runtime.NewError("item not found", CodeInvalidArg)
@@ -68,6 +71,7 @@ var (
 	// Using CodeInvalidArg instead of fmt.Errorf so the SDK treats these as non-retryable.
 	ErrMatchTooShort     = runtime.NewError("match duration too short", CodeInvalidArg)
 	ErrNoActiveMatch     = runtime.NewError("no active match found", CodeInvalidArg)
+	ErrMatchSettled      = runtime.NewError("match already settled", CodeInvalidArg)
 	ErrMatchIDMismatch   = runtime.NewError("match ID mismatch", CodeInvalidArg)
 	ErrStaleMatchExpired = runtime.NewError("stale active match expired", CodeInvalidArg)
 

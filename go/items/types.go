@@ -306,7 +306,18 @@ func getDailyJourneyState(ctx context.Context, logger runtime.Logger, nk runtime
 		return data, nil, errors.ErrUnmarshal
 	}
 
+	// Writers persist what they read: a stale day here would bank onto yesterday's balance, which submit's
+	// own reset then wipes, zeroing the first match of every day.
+	CheckAndResetDailyJourney(&data)
 	return data, storageObj, nil
+}
+
+// "*" makes the first write create-only, so two writers racing on a missing object can't overwrite each other.
+func storageVersionOrCreate(obj *api.StorageObject) string {
+	if obj == nil {
+		return "*"
+	}
+	return obj.GetVersion()
 }
 
 // CheckAndResetDailyJourney applies the midnight UTC lazy reset if necessary.
@@ -349,36 +360,25 @@ type PetTreatRequest struct {
 	Count int    `json:"count"` // number of treats to use in one atomic call; defaults to 1
 }
 
-// RoundResult is one player's self-reported round outcome, embedded in MatchResultRequest.Rounds[].
-// The server cross-validates this against RoundRecord (written by report_round_result) —
-// discrepancies between the two streams are the primary audit signal.
-type RoundResult struct {
-	RoundNumber int   `json:"round"`
-	PlayerWon   bool  `json:"player_won"`
-	Survived    bool  `json:"survived"`    // true if player health > 0 at round end
-	DurationMs  int64 `json:"duration_ms"` // milliseconds; matches RoundRecord.DurationMs for direct comparison
-}
-
 // Match Result Types
 type MatchResultRequest struct {
-	MatchID           string        `json:"match_id"`
-	Won               bool          `json:"won"`
-	FinalScore        int           `json:"final_score"`
-	OpponentScore     int           `json:"opponent_score"`
-	MatchDurationSec  int           `json:"match_duration_sec"`
-	EquippedPetID     uint32        `json:"equipped_pet_id"`
-	EquippedClassID   uint32        `json:"equipped_class_id"`
-	OpponentPetID     uint32        `json:"opponent_pet_id,omitempty"`
-	OpponentClassID   uint32        `json:"opponent_class_id,omitempty"`
-	RoundsWon         int           `json:"rounds_won"`
-	RoundsLost        int           `json:"rounds_lost"`
-	Rounds            []RoundResult `json:"rounds"`             // Per-round history; server validates plausibility
-	OpponentForfeited bool          `json:"opponent_forfeited"` // Whether the opponent forfeited the match
-	AbilitiesCast     int           `json:"abilities_cast"`
-	APM               int           `json:"apm"`
-	PiecesPlaced      int           `json:"pieces_placed"`
-	TowerHeight       int           `json:"tower_height"`
-	OpponentName      string        `json:"opponent_name,omitempty"`
+	MatchID           string `json:"match_id"`
+	Won               bool   `json:"won"`
+	FinalScore        int    `json:"final_score"`
+	OpponentScore     int    `json:"opponent_score"`
+	MatchDurationSec  int    `json:"match_duration_sec"`
+	EquippedPetID     uint32 `json:"equipped_pet_id"`
+	EquippedClassID   uint32 `json:"equipped_class_id"`
+	OpponentPetID     uint32 `json:"opponent_pet_id,omitempty"`
+	OpponentClassID   uint32 `json:"opponent_class_id,omitempty"`
+	RoundsWon         int    `json:"rounds_won"`
+	RoundsLost        int    `json:"rounds_lost"`
+	OpponentForfeited bool   `json:"opponent_forfeited"` // Whether the opponent forfeited the match
+	AbilitiesCast     int    `json:"abilities_cast"`
+	APM               int    `json:"apm"`
+	PiecesPlaced      int    `json:"pieces_placed"`
+	TowerHeight       int    `json:"tower_height"`
+	OpponentName      string `json:"opponent_name,omitempty"`
 }
 
 // Leaderboard & Competitive System

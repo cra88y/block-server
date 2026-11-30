@@ -89,7 +89,8 @@ func RpcSendGameInvite(
 	if readErr == nil && len(activeMatchObjs) > 0 {
 		var activeMatch ActiveMatch
 		if json.Unmarshal([]byte(activeMatchObjs[0].Value), &activeMatch) == nil {
-			if activeMatch.MatchID != req.MatchID {
+			// A settled lock is the previous match, not a claim about this one.
+			if activeMatch.SettledAt == 0 && activeMatch.MatchID != req.MatchID {
 				logger.WithFields(map[string]interface{}{
 					"sender":           ResolveAnalyticsUID(senderID),
 					"claimed_match_id": req.MatchID,
