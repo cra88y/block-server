@@ -8,39 +8,45 @@ const (
 	CodeInternal   = 13 // codes.Internal
 	CodeInvalidArg = 3  // codes.InvalidArgument
 	CodeForbidden  = 7  // codes.PermissionDenied
+	// Not retryable by design: the client must re-sync before any retry can succeed. 14/13 map to HTTP 503/500,
+	// which the client's HTTP layer retries until it throws "Exceeded max retry attempts" and drops the verdict.
+	CodeFailedPrecondition = 9 // codes.FailedPrecondition
 )
 
 // Unified error definitions
 var (
 	// Internal errors (code 13)
-	ErrInternalError          = runtime.NewError("internal server error", CodeInternal)
-	ErrMarshal                = runtime.NewError("cannot marshal type", CodeInternal)
-	ErrUnmarshal              = runtime.NewError("cannot unmarshal type", CodeInternal)
-	ErrNoCategory             = runtime.NewError("invalid category", CodeInternal)
-	ErrInvalidItem            = runtime.NewError("invalid item", CodeInternal)
-	ErrInvalidLevelTree       = runtime.NewError("level tree doesnt exist", CodeInternal)
-	ErrParse                  = runtime.NewError("error parsing value", CodeInternal)
-	ErrInventoryFailure       = runtime.NewError("inventory system error", CodeInternal)
-	ErrInvalidConfig          = runtime.NewError("invalid item configuration", CodeInternal)
-	ErrFailedGrantPetXP       = runtime.NewError("failed to grant pet XP", CodeInternal)
-	ErrFailedCheckOwnership   = runtime.NewError("failed to check pet ownership", CodeInternal)
-	ErrCouldNotGetAccount     = runtime.NewError("could not get user account", CodeInternal)
-	ErrCouldNotReadStorage    = runtime.NewError("could not read storage", CodeInternal)
-	ErrCouldNotWriteStorage   = runtime.NewError("could not write storage", CodeInternal)
-	ErrCouldNotUnmarshal      = runtime.NewError("could not unmarshal storage data", CodeInternal)
-	ErrCouldNotUpdateWallet   = runtime.NewError("could not update wallet", CodeInternal)
+	ErrInternalError        = runtime.NewError("internal server error", CodeInternal)
+	ErrMarshal              = runtime.NewError("cannot marshal type", CodeInternal)
+	ErrUnmarshal            = runtime.NewError("cannot unmarshal type", CodeInternal)
+	ErrNoCategory           = runtime.NewError("invalid category", CodeInternal)
+	ErrInvalidItem          = runtime.NewError("invalid item", CodeInternal)
+	ErrInvalidLevelTree     = runtime.NewError("level tree doesnt exist", CodeInternal)
+	ErrParse                = runtime.NewError("error parsing value", CodeInternal)
+	ErrInventoryFailure     = runtime.NewError("inventory system error", CodeInternal)
+	ErrInvalidConfig        = runtime.NewError("invalid item configuration", CodeInternal)
+	ErrFailedGrantPetXP     = runtime.NewError("failed to grant pet XP", CodeInternal)
+	ErrFailedCheckOwnership = runtime.NewError("failed to check pet ownership", CodeInternal)
+	ErrCouldNotGetAccount   = runtime.NewError("could not get user account", CodeInternal)
+	ErrCouldNotReadStorage  = runtime.NewError("could not read storage", CodeInternal)
+	ErrCouldNotWriteStorage = runtime.NewError("could not write storage", CodeInternal)
+	ErrCouldNotUnmarshal    = runtime.NewError("could not unmarshal storage data", CodeInternal)
+	ErrCouldNotUpdateWallet = runtime.NewError("could not update wallet", CodeInternal)
 
 	ErrEquipmentUnavailable   = runtime.NewError("equipment system unavailable", CodeInternal)
 	ErrInventoryUnavailable   = runtime.NewError("inventory system unavailable", CodeInternal)
 	ErrProgressionUnavailable = runtime.NewError("progression unavailable", CodeInternal)
 
 	// Invalid argument errors (code 3)
-	ErrNoInputAllowed          = runtime.NewError("no input allowed", CodeInvalidArg)
-	ErrNoUserIdFound           = runtime.NewError("no user ID in context", CodeInvalidArg)
-	ErrInvalidInput            = runtime.NewError("invalid request", CodeInvalidArg)
+	ErrNoInputAllowed = runtime.NewError("no input allowed", CodeInvalidArg)
+	ErrNoUserIdFound  = runtime.NewError("no user ID in context", CodeInvalidArg)
+	ErrInvalidInput   = runtime.NewError("invalid request", CodeInvalidArg)
 	// The only error that tells the client to finish a StoreKit transaction without a grant; every other
 	// failure keeps it for the sweep. Reserve it for verdicts no retry, account or catalog change can reverse.
-	ErrIAPRejected             = runtime.NewError("iap_rejected", CodeInvalidArg)
+	ErrIAPRejected = runtime.NewError("iap_rejected", CodeInvalidArg)
+	// Client must update the app (version) or re-stamp its session with the live config (config) before retrying.
+	ErrVersionMismatch         = runtime.NewError("version_mismatch", CodeFailedPrecondition)
+	ErrConfigMismatch          = runtime.NewError("config_mismatch", CodeFailedPrecondition)
 	ErrNotOwned                = runtime.NewError("item not owned", CodeInvalidArg)
 	ErrInvalidItemID           = runtime.NewError("invalid item ID", CodeInvalidArg)
 	ErrItemNotFound            = runtime.NewError("item not found", CodeInvalidArg)

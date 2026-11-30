@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"time"
 
+	"block-server/errors"
 	"block-server/items"
 	"block-server/session"
 
@@ -58,10 +59,10 @@ func InitModule(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runti
 	versionGateHook := func(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, in *rtapi.Envelope) (*rtapi.Envelope, error) {
 		vars, ok := ctx.Value(runtime.RUNTIME_CTX_VARS).(map[string]string)
 		if !ok || !items.IsVersionValid(vars["app_version"], items.GetMinClientVersion()) {
-			return nil, runtime.NewError("version_mismatch", 13)
+			return nil, errors.ErrVersionMismatch
 		}
 		if items.GetConfigVersion() != "" && vars["config_version"] != items.GetConfigVersion() {
-			return nil, runtime.NewError("config_mismatch", 14)
+			return nil, errors.ErrConfigMismatch
 		}
 		return in, nil
 	}
@@ -80,10 +81,10 @@ func InitModule(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runti
 		return func(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 			vars, ok := ctx.Value(runtime.RUNTIME_CTX_VARS).(map[string]string)
 			if !ok || !items.IsVersionValid(vars["app_version"], items.GetMinClientVersion()) {
-				return "", runtime.NewError("version_mismatch", 13)
+				return "", errors.ErrVersionMismatch
 			}
 			if items.GetConfigVersion() != "" && vars["config_version"] != items.GetConfigVersion() {
-				return "", runtime.NewError("config_mismatch", 14)
+				return "", errors.ErrConfigMismatch
 			}
 			return next(ctx, logger, db, nk, payload)
 		}
