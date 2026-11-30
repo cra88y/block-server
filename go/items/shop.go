@@ -92,20 +92,13 @@ type RotationConfig struct {
 	EpochStart           string `json:"epoch_start"`
 }
 
-type IAPBundleReward struct {
-	Type   string `json:"type"`              // "currency", "pet", "class", "lootbox"
-	ID     string `json:"id,omitempty"`      // e.g., "gems", "premium" (for lootboxes)
-	ItemID uint32 `json:"item_id,omitempty"` // e.g., 4 (for pets/classes)
-	Amount int    `json:"amount,omitempty"`  // For currencies/lootboxes
-}
-
 type IAPProduct struct {
-	ProductID     string            `json:"product_id"`
-	Gems          int               `json:"gems"` // Base gems (legacy/simple support)
-	USDCents      int               `json:"usd_cents"`
-	RevokeGemDebt int               `json:"revoke_gem_debt"`   // Penalty applied if bundle is refunded
-	Rewards       []IAPBundleReward `json:"rewards,omitempty"` // Dynamic starter pack contents
-	IsEnabled     *bool             `json:"is_enabled,omitempty"`
+	ProductID     string   `json:"product_id"`
+	Gems          int      `json:"gems"` // Base gems (legacy/simple support)
+	USDCents      int      `json:"usd_cents"`
+	RevokeGemDebt int      `json:"revoke_gem_debt"` // Penalty applied if bundle is refunded
+	Rewards       []Reward `json:"rewards,omitempty"`
+	IsEnabled     *bool    `json:"is_enabled,omitempty"`
 }
 
 func (p *IAPProduct) Active() bool {
@@ -126,8 +119,12 @@ type ValidateIAPPayload struct {
 var shopConfig *ShopConfig
 
 func LoadShopData() error {
+	// Shop rewards reference items, so validation needs game data; LoadGameData is once-only.
+	if err := LoadGameData(); err != nil {
+		return err
+	}
 	shopConfig = &ShopConfig{}
-	if err := json.Unmarshal(shopdata, shopConfig); err != nil {
+	if err := decodeStrict(shopdata, shopConfig); err != nil {
 		return fmt.Errorf("failed to parse shop.json: %w", err)
 	}
 
@@ -148,7 +145,7 @@ func LoadShopData() error {
 		}
 	}
 
-	return nil
+	return validateRewardConfig()
 }
 
 func GetShopConfig() *ShopConfig {
@@ -653,11 +650,9 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		return "", rejectIAP(logger, userID, req.ProductID, "malformed_jws", errors.ErrInvalidInput)
 	}
 	if providerPayload.AppAccountToken == "" || !strings.EqualFold(providerPayload.AppAccountToken, userID) {
-		LogCriticalAlert(ctx, logger, fmt.Sprintf("%s CRITICAL: Identity Binding failure!", logPrefix), nil, map[string]interface{}{
-			"appAccountToken": providerPayload.AppAccountToken,
-			"userID":          userID,
-		})
-		return "", rejectIAP(logger, userID, req.ProductID, "binding_mismatch", errors.ErrInvalidInput)
+		// Routine on shared devices (two accounts, one Apple ID); the iap_rejected metric tracks the rate.
+		logger.Warn("%s Transaction bound to another account (token=%s)", logPrefix, providerPayload.AppAccountToken)
+		return "", rejectIAP(logger, userID, req.ProductID, "binding_mismatch", errors.ErrIAPBindingMismatch)
 	}
 
 	if !isIAPEnabledForUser(ctx, nk, userID) {
@@ -735,25 +730,9 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	}
 
 	mutator := NewInventoryMutator()
-	for _, reward := range product.Rewards {
-		if reward.Type == "currency" {
-			pending.AddWalletUpdateWithContext(userID, map[string]int64{reward.ID: int64(reward.Amount)}, "iap_grant", req.ProductID)
-		} else if reward.Type == "lootbox" {
-			for i := 0; i < reward.Amount; i++ {
-				_, boxWrite, err := PrepareCreateLootbox(userID, reward.ID)
-				if err != nil {
-					logger.Error("%s Failed to prepare bundle lootbox %s: %v", logPrefix, reward.ID, err)
-					return "", errors.ErrInternalError
-				}
-				if boxWrite != nil {
-					pending.AddStorageWrite(boxWrite)
-				}
-			}
-		} else if _, ok := NormalizeItemCategory(reward.Type); ok {
-			mutator.AddItem(reward.Type, reward.ItemID)
-		} else {
-			logger.Warn("%s Unrecognized IAP reward type: %s", logPrefix, reward.Type)
-		}
+	if err := PrepareGrant(userID, product.Rewards, "iap_grant", req.ProductID, "purchase", pending, mutator, nil); err != nil {
+		logger.Error("%s Failed to prepare bundle grant: %v", logPrefix, err)
+		return "", errors.ErrInternalError
 	}
 
 	invPending, err := mutator.CompileWrites(ctx, nk, logger, userID)
@@ -1144,19 +1123,23 @@ func RevokeIAPPurchaseInternal(ctx context.Context, logger runtime.Logger, db *s
 		return errors.ErrUnmarshal
 	}
 
-	gemDeduction := product.Gems
+	// Revoke is the inverse of the grant: base gems plus every currency in rewards, unless a fixed gem debt overrides gems.
+	owed := CurrencyTotals(product.Rewards)
+	owed["gems"] += int64(product.Gems)
 	if product.RevokeGemDebt > 0 {
-		gemDeduction = product.RevokeGemDebt
+		owed["gems"] = int64(product.RevokeGemDebt)
 	}
-
-	currentGems := wallet["gems"]
-	actualDeduction := int64(gemDeduction)
-	if actualDeduction > currentGems {
-		actualDeduction = currentGems // Confiscate remaining gems; avoids MultiUpdate negative-balance rejection
-	}
-
-	if actualDeduction > 0 {
-		pending.AddWalletDeductionWithContext(userID, "gems", actualDeduction, "revoke_purchase", grant.ProductId)
+	var actualDeduction int64 // gems, for telemetry
+	for currency, amount := range owed {
+		// Confiscate what remains rather than breach Nakama's non-negative balance, which would reject the whole batch.
+		take := min(amount, wallet[currency])
+		if take <= 0 {
+			continue
+		}
+		pending.AddWalletDeductionWithContext(userID, currency, take, "revoke_purchase", grant.ProductId)
+		if currency == "gems" {
+			actualDeduction = take
+		}
 	}
 
 	mutator := NewInventoryMutator()

@@ -61,6 +61,7 @@ func (s *StarterPack) DefaultPieceStyle() uint32 {
 
 type Pet struct {
 	Name          string   `json:"name"`
+	IsEnabled     bool     `json:"is_enabled"`
 	SpriteCount   int      `json:"spriteCount"`
 	AbilityIDs    []uint32 `json:"abilityIds"`
 	AbilitySet    map[uint32]struct{}
@@ -75,6 +76,7 @@ type Pet struct {
 
 type Class struct {
 	Name          string   `json:"name"`
+	IsEnabled     bool     `json:"is_enabled"`
 	SpriteCount   int      `json:"spriteCount"`
 	AbilityIDs    []uint32 `json:"abilityIds"`
 	AbilitySet    map[uint32]struct{}
@@ -88,29 +90,36 @@ type Class struct {
 }
 
 type Background struct {
-	Name string `json:"name"`
+	Name      string `json:"name"`
+	IsEnabled bool   `json:"is_enabled"`
 }
 
 type PieceStyle struct {
-	Name string `json:"name"`
+	Name      string `json:"name"`
+	IsEnabled bool   `json:"is_enabled"`
 }
 
 type LevelTree struct {
-	MaxLevel            int    `json:"max_level"`
-	LevelThresholds     []int  `json:"level_thresholds"`
-	UpgradeCostCurrency string `json:"upgrade_cost_currency"`
-	CostPerUpgrade      int    `json:"cost_per_upgrade"`
-	XpPerUpgrade        int    `json:"xp_per_upgrade"`
-	Rewards             map[string]struct {
-		Gold        string `json:"gold,omitempty"`
-		Gems        string `json:"gems,omitempty"`
-		Abilities   string `json:"abilities,omitempty"`
-		Backgrounds string `json:"backgrounds,omitempty"`
-		PieceStyles string `json:"piece_styles,omitempty"`
-		Sprites     string `json:"sprites,omitempty"`
-		Pets        string `json:"pets,omitempty"`
-		Classes     string `json:"classes,omitempty"`
-	} `json:"rewards"`
+	MaxLevel            int                        `json:"max_level"`
+	LevelThresholds     []int                      `json:"level_thresholds"`
+	UpgradeCostCurrency string                     `json:"upgrade_cost_currency"`
+	CostPerUpgrade      int                        `json:"cost_per_upgrade"`
+	XpPerUpgrade        int                        `json:"xp_per_upgrade"`
+	Rewards             map[string]LevelTreeReward `json:"rewards"`
+}
+
+// Strict-decoded so a key the server doesn't grant fails boot instead of being silently dropped.
+type LevelTreeReward struct {
+	Gold        string `json:"gold,omitempty"`
+	Gems        string `json:"gems,omitempty"`
+	Treats      string `json:"treats,omitempty"`
+	Lootbox     string `json:"lootbox,omitempty"` // tier name; one box
+	Abilities   string `json:"abilities,omitempty"`
+	Backgrounds string `json:"backgrounds,omitempty"`
+	PieceStyles string `json:"piece_styles,omitempty"`
+	Sprites     string `json:"sprites,omitempty"`
+	Pets        string `json:"pets,omitempty"`
+	Classes     string `json:"classes,omitempty"`
 }
 
 const (
@@ -142,8 +151,6 @@ type TierState struct {
 type RewardMutations struct {
 	GrantedAbilities []int32
 	GrantedSprites   []uint32
-	WalletChanges    map[string]int64
-	InventoryChanges []uint32
 }
 
 type ItemProgression struct {

@@ -45,8 +45,10 @@ var (
 	// failure keeps it for the sweep. Reserve it for verdicts no retry, account or catalog change can reverse.
 	ErrIAPRejected = runtime.NewError("iap_rejected", CodeInvalidArg)
 	// Client must update the app (version) or re-stamp its session with the live config (config) before retrying.
-	ErrVersionMismatch         = runtime.NewError("version_mismatch", CodeFailedPrecondition)
-	ErrConfigMismatch          = runtime.NewError("config_mismatch", CodeFailedPrecondition)
+	ErrVersionMismatch = runtime.NewError("version_mismatch", CodeFailedPrecondition)
+	ErrConfigMismatch  = runtime.NewError("config_mismatch", CodeFailedPrecondition)
+	// The transaction is valid but bound to another account; the client keeps it unfinished so the owner can settle it.
+	ErrIAPBindingMismatch      = runtime.NewError("iap_binding_mismatch", CodeInvalidArg)
 	ErrNotOwned                = runtime.NewError("item not owned", CodeInvalidArg)
 	ErrInvalidItemID           = runtime.NewError("invalid item ID", CodeInvalidArg)
 	ErrItemNotFound            = runtime.NewError("item not found", CodeInvalidArg)

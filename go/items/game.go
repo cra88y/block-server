@@ -21,11 +21,18 @@ var (
 	minClientVersion string
 )
 
-// LoadGameData loads and parses game data from embedded JSON
+// The error is latched with the Once: a retry after a failed load must keep failing, not return nil with GameData unset.
+var gameDataErr error
+
 func LoadGameData() error {
+	GameDataOnce.Do(func() { gameDataErr = loadGameData() })
+	return gameDataErr
+}
+
+func loadGameData() error {
 	var initErr error
 	var parseErrors []error
-	GameDataOnce.Do(func() {
+	func() {
 		var raw struct {
 			Items struct {
 				Pets        map[string]Pet        `json:"pets"`
@@ -35,15 +42,18 @@ func LoadGameData() error {
 				LevelTrees  map[string]LevelTree  `json:"level_trees"`
 				StatCurves  map[string][]uint32   `json:"stat_curves"`
 			} `json:"items"`
-			Economy             EconomyConfig `json:"economy"`
-			StarterPack         StarterPack   `json:"starter_pack"`
-			ConfigVersion       string        `json:"config_version"`
+			Economy       EconomyConfig `json:"economy"`
+			StarterPack   StarterPack   `json:"starter_pack"`
+			ConfigVersion string        `json:"config_version"`
+			// Client-owned keys in the shared file, named so strict decoding still rejects typos.
+			Version             json.RawMessage `json:"version"`
+			Telemetry           json.RawMessage `json:"telemetry"`
 			VersionRequirements struct {
 				MinClientVersion string `json:"min_client_version"`
 			} `json:"version_requirements"`
 		}
 
-		if err := json.Unmarshal(gamedata, &raw); err != nil {
+		if err := decodeStrict(gamedata, &raw); err != nil {
 			initErr = err
 			return
 		}
@@ -121,7 +131,7 @@ func LoadGameData() error {
 			}
 			GameData.PieceStyles[uint32(id)] = v
 		}
-	})
+	}()
 
 	if len(parseErrors) > 0 {
 		initErr = fmt.Errorf("%d parse errors: %+v", len(parseErrors), parseErrors)

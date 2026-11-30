@@ -127,10 +127,6 @@
       },
       {
         "type": "background",
-        "id": 38
-      },
-      {
-        "type": "background",
         "id": 39
       },
       {
@@ -225,10 +221,6 @@
       },
       {
         "type": "piece_style",
-        "id": 29
-      },
-      {
-        "type": "piece_style",
         "id": 31
       },
       {
@@ -302,34 +294,6 @@
       {
         "type": "piece_style",
         "id": 59
-      }
-    ],
-    "pets": [
-      {
-        "type": "pet",
-        "id": 1
-      },
-      {
-        "type": "pet",
-        "id": 2
-      },
-      {
-        "type": "pet",
-        "id": 3
-      }
-    ],
-    "classes": [
-      {
-        "type": "class",
-        "id": 1
-      },
-      {
-        "type": "class",
-        "id": 2
-      },
-      {
-        "type": "class",
-        "id": 3
       }
     ],
     "shop_piece_styles": [
@@ -559,29 +523,24 @@
     },
     {
       "product_id": "starter_pack",
-      "is_enabled": false,
-      "usd_cents": 999,
+      "is_enabled": true,
+      "usd_cents": 699,
       "rewards": [
         {
           "type": "pet",
-          "item_id": 2
-        },
-        {
-          "type": "class",
-          "item_id": 2
-        },
-        {
-          "type": "background",
           "item_id": 1
         },
         {
-          "type": "piece_style",
-          "item_id": 7
+          "type": "class",
+          "item_id": 1
         },
         {
-          "type": "currency",
-          "id": "gems",
-          "amount": 500
+          "type": "background",
+          "item_id": 23
+        },
+        {
+          "type": "piece_style",
+          "item_id": 32
         }
       ]
     }

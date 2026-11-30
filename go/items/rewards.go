@@ -72,215 +72,93 @@ func PrepareLevelRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 	mutations := RewardMutations{
 		GrantedAbilities: make([]int32, 0),
 		GrantedSprites:   make([]uint32, 0),
-		WalletChanges:    make(map[string]int64),
-		InventoryChanges: make([]uint32, 0),
 	}
 
 	tree, exists := GetLevelTree(treeName)
 	if !exists {
 		return nil, mutations, errors.ErrInvalidLevelTree
 	}
-
-	levelStr := strconv.Itoa(level)
-	rewardData, exists := tree.Rewards[levelStr]
+	rewardData, exists := tree.Rewards[strconv.Itoa(level)]
 	if !exists {
-		// No rewards for this level
 		return nil, mutations, nil
 	}
-
-	// Build reward index map to get position-based indices for this level
-	indexMap := BuildRewardIndexMap(treeName)
-	rewardIndices := indexMap[level]
-
-	// Get pool sizes for bounds checking
-	switch itemType {
-	case "pet", storageKeyPet:
-		if _, exists := GetPet(itemID); exists {
-			// Item exists
-		}
-	case "class", storageKeyClass:
-		if _, exists := GetClass(itemID); exists {
-			// Item exists
-		}
+	if !ValidateItemExists(itemType, itemID) {
+		LogWarn(ctx, logger, "Invalid item ID for level rewards")
+		return nil, mutations, errors.ErrInvalidItemID
 	}
 
-	rewards := make(map[string]uint32)
-
-	// currency rewards
-	if rewardData.Gold != "" {
-		val, err := ParseUint32Safely(rewardData.Gold, logger)
-		if err != nil {
-			return nil, mutations, errors.ErrParse
-		}
-		rewards["gold"] = val
-	}
-	if rewardData.Gems != "" {
-		val, err := ParseUint32Safely(rewardData.Gems, logger)
-		if err != nil {
-			return nil, mutations, errors.ErrParse
-		}
-		rewards["gems"] = val
-	}
-
-	// progression rewards - use position-based indices from the index map
-	if rewardData.Abilities != "" && rewardIndices.AbilityIndex >= 0 {
-		rewards["abilities"] = uint32(rewardIndices.AbilityIndex)
-	}
-	if rewardData.Sprites != "" && rewardIndices.SpriteIndex >= 0 {
-		rewards["sprites"] = uint32(rewardIndices.SpriteIndex)
-	}
-
-	// item rewards
-	if rewardData.Backgrounds != "" {
-		val, err := ParseUint32Safely(rewardData.Backgrounds, logger)
-		if err != nil {
-			return nil, mutations, errors.ErrParse
-		}
-		if val > 0 {
-			rewards["backgrounds"] = val
-		}
-	}
-	if rewardData.PieceStyles != "" {
-		val, err := ParseUint32Safely(rewardData.PieceStyles, logger)
-		if err != nil {
-			return nil, mutations, errors.ErrParse
-		}
-		if val > 0 {
-			rewards["piece_styles"] = val
-		}
-	}
-	if rewardData.Pets != "" {
-		val, err := ParseUint32Safely(rewardData.Pets, logger)
-		if err != nil {
-			return nil, mutations, errors.ErrParse
-		}
-		if val > 0 {
-			rewards["pets"] = val
-		}
-	}
-	if rewardData.Classes != "" {
-		val, err := ParseUint32Safely(rewardData.Classes, logger)
-		if err != nil {
-			return nil, mutations, errors.ErrParse
-		}
-		if val > 0 {
-			rewards["classes"] = val
-		}
-	}
-
-	pending, err := PrepareRewardItems(ctx, nk, logger, userID, rewards, itemType, itemID, &mutations, mutator)
+	grants, err := resolveLevelGrants(rewardData, itemType, itemID)
 	if err != nil {
+		return nil, mutations, errors.ErrParse
+	}
+
+	// Abilities and sprites are positional unlocks on the character, not grants; the index map assigns each level its slot.
+	indices := BuildRewardIndexMap(treeName)[level]
+	maxAbilities, maxSprites := positionalPoolSizes(itemType, itemID)
+	if rewardData.Abilities != "" && indices.AbilityIndex >= 0 && indices.AbilityIndex < maxAbilities {
+		mutations.GrantedAbilities = append(mutations.GrantedAbilities, int32(indices.AbilityIndex))
+	}
+	if rewardData.Sprites != "" && indices.SpriteIndex >= 0 && indices.SpriteIndex < maxSprites {
+		mutations.GrantedSprites = append(mutations.GrantedSprites, uint32(indices.SpriteIndex))
+	}
+
+	pending := NewPendingWrites()
+	payload := notify.NewRewardPayload("level_up")
+	if err := PrepareGrant(userID, grants, "track_payout", fmt.Sprintf("%s_%d", itemType, itemID), "level_up", pending, mutator, payload); err != nil {
 		LogError(ctx, logger, "Reward prepare failed", err)
 		return nil, mutations, err
 	}
-
+	if payload.Wallet != nil || payload.Inventory != nil || len(payload.Lootboxes) > 0 {
+		pending.Payload = payload
+	}
 	return pending, mutations, nil
 }
 
-// Prepares currency and item rewards without committing.
-// Returns *PendingWrites to be merged and committed via MultiUpdate.
-func PrepareRewardItems(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger, userID string, rewards map[string]uint32, itemType string, itemID uint32, mutations *RewardMutations, mutator *InventoryMutator) (*PendingWrites, error) {
-	pending := NewPendingWrites()
-	walletChanges := make(map[string]int64)
-	grantedItems := make([]notify.ItemGrant, 0)
-
-	if !ValidateItemExists(itemType, itemID) {
-		LogWarn(ctx, logger, "Invalid item ID for prepare_reward_items")
-		return nil, errors.ErrInvalidItemID
-	}
-
-	for rewardType, amount := range rewards {
-		switch rewardType {
-		case "abilities", "sprites":
-			var maxAbilitiesAvailable int
-			var maxSpritesAvailable int
-			var itemExists bool
-
-			switch itemType {
-			case CategoryPet, storageKeyPet:
-				if pet, exists := GetPet(itemID); exists {
-					maxAbilitiesAvailable = len(pet.AbilityIDs)
-					maxSpritesAvailable = pet.SpriteCount
-					itemExists = true
-				}
-			case CategoryClass, storageKeyClass:
-				if class, exists := GetClass(itemID); exists {
-					maxAbilitiesAvailable = len(class.AbilityIDs)
-					maxSpritesAvailable = class.SpriteCount
-					itemExists = true
-				}
-			}
-
-			if !itemExists {
-				LogWarn(ctx, logger, "Attempted to grant rewards for non-existent item")
-				continue
-			}
-
-			rewardIndex := int(amount) // amount is the position-based index
-
-			maxAvailable := maxAbilitiesAvailable
-			if rewardType == "sprites" {
-				maxAvailable = maxSpritesAvailable
-			}
-
-			if rewardIndex >= maxAvailable {
-				// Client may submit an out-of-bounds index if UI desyncs; silently discard to prevent economy exploit without halting the batch.
-				continue
-			}
-
-			switch rewardType {
-			case "abilities":
-				mutations.GrantedAbilities = append(mutations.GrantedAbilities, int32(rewardIndex))
-			case "sprites":
-				mutations.GrantedSprites = append(mutations.GrantedSprites, uint32(rewardIndex))
-			}
-
-		case "backgrounds", "piece_styles", "pets", "classes":
-			spec, ok := NormalizeItemCategory(rewardType)
-			if !ok {
-				continue
-			}
-
-			rewardIDs := GetRewardItemIDs(itemType, itemID, rewardType, amount)
-
-			for _, id := range rewardIDs {
-				mutator.AddItem(spec.StorageKey, id)
-				grantedItems = append(grantedItems, notify.ItemGrant{
-					ID:   id,
-					Type: spec.SingularType,
-				})
-			}
-		default:
-			// Ockham's Passthrough: If it's not a complex item, route it to the wallet bucket.
-			walletChanges[rewardType] = int64(amount)
+// Converts a tree entry into the shared Reward list. Item counts are relative: the first N of this character's list.
+func resolveLevelGrants(r LevelTreeReward, itemType string, itemID uint32) ([]Reward, error) {
+	var grants []Reward
+	for currency, raw := range map[string]string{"gold": r.Gold, "gems": r.Gems, "treats": r.Treats} {
+		if raw == "" {
+			continue
+		}
+		val, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		if val > 0 {
+			grants = append(grants, Reward{Type: RewardTypeCurrency, ID: currency, Amount: int(val)})
 		}
 	}
-
-	if len(walletChanges) > 0 {
-		pending.AddWalletUpdateWithContext(userID, walletChanges, "track_payout", fmt.Sprintf("%s_%d", itemType, itemID))
+	if r.Lootbox != "" {
+		grants = append(grants, Reward{Type: RewardTypeLootbox, ID: r.Lootbox, Amount: 1})
 	}
-
-	payload := notify.NewRewardPayload("level_up")
-	hasContent := false
-
-	if len(walletChanges) > 0 {
-		payload.Wallet = &notify.WalletDelta{
-			Gold: int(walletChanges["gold"]),
-			Gems: int(walletChanges["gems"]),
+	for key, raw := range map[string]string{"backgrounds": r.Backgrounds, "piece_styles": r.PieceStyles, "pets": r.Pets, "classes": r.Classes} {
+		if raw == "" {
+			continue
 		}
-		hasContent = true
+		count, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range GetRewardItemIDs(itemType, itemID, key, uint32(count)) {
+			grants = append(grants, Reward{Type: key, ItemID: id})
+		}
 	}
+	return grants, nil
+}
 
-	if len(grantedItems) > 0 {
-		payload.Inventory = &notify.InventoryDelta{Items: grantedItems}
-		hasContent = true
+func positionalPoolSizes(itemType string, itemID uint32) (abilities, sprites int) {
+	switch itemType {
+	case CategoryPet, storageKeyPet:
+		if pet, ok := GetPet(itemID); ok {
+			return len(pet.AbilityIDs), pet.SpriteCount
+		}
+	case CategoryClass, storageKeyClass:
+		if class, ok := GetClass(itemID); ok {
+			return len(class.AbilityIDs), class.SpriteCount
+		}
 	}
-
-	if hasContent {
-		pending.Payload = payload
-	}
-
-	return pending, nil
+	return 0, 0
 }
 
 // Calculates XP and level gains. Returns pending writes for progression and level rewards.

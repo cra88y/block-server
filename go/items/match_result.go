@@ -19,9 +19,9 @@ const (
 	storageKeyCurrentMatch       = "current"
 	storageCollectionSettlement  = "match_settlement"
 	systemUserID                 = "00000000-0000-0000-0000-000000000000"
-	matchNotifyMaxWorkers    = 256
-	matchTelemetryMaxWorkers = 64
-	matchAsyncTaskTimeout    = 3 * time.Second
+	matchNotifyMaxWorkers        = 256
+	matchTelemetryMaxWorkers     = 64
+	matchAsyncTaskTimeout        = 3 * time.Second
 )
 
 // Isolate critical notifications/stats from telemetry bursts with zero RPC-thread blocking.
@@ -134,17 +134,17 @@ type MatchCompletedTelemetry struct {
 	LoserClassID      *uint32 `json:"loser_class_id,omitempty"`
 
 	// Goal-Gradient Progression Vector
-	TokensBefore    int   `json:"tokens_before"`
-	TokensAfter     int   `json:"tokens_after"`
-	TokensGranted   int   `json:"tokens_granted"`
-	TokenThreshold  int   `json:"token_threshold"`
-	ExchangesLeft   int   `json:"exchanges_left"`
-	ExchangesMade   int   `json:"exchanges_made"`
-	IsNearMiss      bool  `json:"is_near_miss"`
-	DailyMatches    int   `json:"daily_matches"`
-	LootboxesEarned int   `json:"lootboxes_earned"`
-	XpGranted       *int  `json:"xp_granted,omitempty"`
-	NewPlayerLevel  *int  `json:"new_player_level,omitempty"`
+	TokensBefore    int  `json:"tokens_before"`
+	TokensAfter     int  `json:"tokens_after"`
+	TokensGranted   int  `json:"tokens_granted"`
+	TokenThreshold  int  `json:"token_threshold"`
+	ExchangesLeft   int  `json:"exchanges_left"`
+	ExchangesMade   int  `json:"exchanges_made"`
+	IsNearMiss      bool `json:"is_near_miss"`
+	DailyMatches    int  `json:"daily_matches"`
+	LootboxesEarned int  `json:"lootboxes_earned"`
+	XpGranted       *int `json:"xp_granted,omitempty"`
+	NewPlayerLevel  *int `json:"new_player_level,omitempty"`
 }
 
 // Enforces snake_case wire serialization for per-player reward settlements and goal-gradient vectors.
@@ -1062,7 +1062,7 @@ func processMatchRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 		finalTokens -= thresh
 		finalExchanges--
 		exchangesMade++
-		
+
 		dj.ExchangesLeft--
 
 		tier := GetLootboxConfig().MatchLossTier
@@ -1138,10 +1138,10 @@ func processMatchRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 		CarryOverTokens: nil,
 	}
 	result.Economy = &notify.EconomyState{
-		ExchangesLeft:  notify.IntPtr(int(finalExchanges)),
-		RoundTokens:    notify.IntPtr(int(finalTokens)),
-		TokensEarned:   notify.IntPtr(effectiveEarned),
-		ExchangesMade:  exchangesMade,
+		ExchangesLeft: notify.IntPtr(int(finalExchanges)),
+		RoundTokens:   notify.IntPtr(int(finalTokens)),
+		TokensEarned:  notify.IntPtr(effectiveEarned),
+		ExchangesMade: exchangesMade,
 	}
 	// If an exchange occurred, expose carry-over so the client can snap to real balance
 	// after the exchange animation. The client uses ExchangesMade > 0 to detect
@@ -1296,10 +1296,10 @@ type EconomyConfig struct {
 	TokensPerSoloRound            int    `json:"tokens_per_solo_round"` // Half-units; default 1 = 0.5 token
 	TokenExchangeThresh           int    `json:"token_exchange_thresh"` // Default 6 = 3.0 tokens trigger
 	TokenRoundCap                 int    `json:"token_round_cap"`       // Only rounds 1..N earn tokens; default 3
-	TokenExchangeLootboxTier      string `json:"token_exchange_lootbox_tier"`
 	TokenExchangesPerDay          int    `json:"token_exchanges_per_day"`
 	DailyMatchesWarmupGoal        int    `json:"daily_matches_warmup_goal"`
 	DailyMatchesWarmupLootboxTier string `json:"daily_matches_warmup_lootbox_tier"`
+	PvpStatLevelCap               int    `json:"pvp_stat_level_cap"` // applied client-side by both peers; the server only carries it
 }
 
 var economyConfig *EconomyConfig
@@ -1314,7 +1314,6 @@ func GetEconomyConfig() *EconomyConfig {
 			TokensPerSoloRound:            1, // 0.5 token per completed round
 			TokenExchangeThresh:           6, // 3.0 tokens
 			TokenRoundCap:                 3, // rounds 4+ earn nothing
-			TokenExchangeLootboxTier:      "standard",
 			TokenExchangesPerDay:          2,
 			DailyMatchesWarmupGoal:        1,
 			DailyMatchesWarmupLootboxTier: "standard",

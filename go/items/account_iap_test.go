@@ -298,8 +298,8 @@ func TestRpcValidateIAPReceiptDeterminism(t *testing.T) {
 		TransactionId:         "tx-2",
 		OriginalTransactionId: "orig-other",
 	})
-	if _, err := RpcValidateIAPReceipt(ctx, &stubLogger{}, nil, nk, string(payloadMismatch)); err != errors.ErrInvalidInput {
-		t.Fatalf("expected ErrInvalidInput for appAccountToken mismatch, got %v", err)
+	if _, err := RpcValidateIAPReceipt(ctx, &stubLogger{}, nil, nk, string(payloadMismatch)); err != errors.ErrIAPBindingMismatch {
+		t.Fatalf("expected ErrIAPBindingMismatch for appAccountToken mismatch, got %v", err)
 	}
 
 	// 3. Refunded receipt flagged by Apple finishes the transaction.
