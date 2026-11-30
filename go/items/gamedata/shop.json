@@ -524,6 +524,7 @@
     {
       "product_id": "starter_pack",
       "is_enabled": true,
+      "min_player_level": 2,
       "usd_cents": 699,
       "rewards": [
         {

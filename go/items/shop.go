@@ -99,6 +99,9 @@ type IAPProduct struct {
 	RevokeGemDebt int      `json:"revoke_gem_debt"` // Penalty applied if bundle is refunded
 	Rewards       []Reward `json:"rewards,omitempty"`
 	IsEnabled     *bool    `json:"is_enabled,omitempty"`
+	// Offers like the starter pack land better once the player has felt the game; this only hides the listing, so a
+	// purchase Apple already charged for still validates and grants.
+	MinPlayerLevel int `json:"min_player_level,omitempty"`
 }
 
 func (p *IAPProduct) Active() bool {
@@ -266,13 +269,40 @@ func getAvailableIAPProducts(ctx context.Context, nk runtime.NakamaModule, userI
 	if shopConfig == nil {
 		return nil
 	}
+	level := -1 // read lazily: most products have no level gate
 	var available []IAPProduct
 	for _, p := range shopConfig.IAPProducts {
-		if p.Active() {
-			available = append(available, p)
+		if !p.Active() {
+			continue
 		}
+		if p.MinPlayerLevel > 0 {
+			if level < 0 {
+				level = readPlayerLevel(ctx, nk, userID)
+			}
+			if level < p.MinPlayerLevel {
+				continue
+			}
+		}
+		available = append(available, p)
 	}
 	return available
+}
+
+// readPlayerLevel reads without GetItemProgression, which creates a record when none exists; a catalog read must not write.
+func readPlayerLevel(ctx context.Context, nk runtime.NakamaModule, userID string) int {
+	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
+		Collection: storageCollectionProgression,
+		Key:        ProgressionKeyPlayer + "0",
+		UserID:     userID,
+	}})
+	if err != nil || len(objects) == 0 {
+		return 1
+	}
+	prog, err := UnmarshalJSON[ItemProgression](objects[0].Value)
+	if err != nil {
+		return 1
+	}
+	return prog.Level
 }
 
 // RpcGetShopCatalog returns the current shop state
