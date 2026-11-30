@@ -16,7 +16,11 @@ type ServerMetaResponse struct {
 	Status           string `json:"status"` // "ok" or "update_required"
 	MinClientVersion string `json:"min_client_version"`
 	ConfigVersion    string `json:"config_version"`
+	Build            string `json:"build"`
 }
+
+// Stamped by the image build (-ldflags -X), so a client can prove which commit it is talking to.
+var buildCommit = "dev"
 
 // RpcGetServerMeta validates the client version before allowing deeper network interaction.
 func RpcGetServerMeta(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
@@ -36,6 +40,7 @@ func RpcGetServerMeta(ctx context.Context, logger runtime.Logger, db *sql.DB, nk
 		Status:           status,
 		MinClientVersion: minClientVersion,
 		ConfigVersion:    GetConfigVersion(),
+		Build:            buildCommit,
 	}
 
 	out, err := json.Marshal(resp)

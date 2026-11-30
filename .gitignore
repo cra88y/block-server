@@ -17,3 +17,5 @@
 Thumbs.db
 
 .agent/
+# real secrets live in Coolify; only the dev-only .env.local is committed
+.env

@@ -8,7 +8,9 @@ ENV CGO_ENABLED 1
 
 WORKDIR /_work
 COPY ./go .
-RUN go build --trimpath --mod=vendor --buildmode=plugin -o ./backend.so
+# Declared after COPY so a new commit only invalidates the build step; get_server_meta reports it.
+ARG SOURCE_COMMIT=unknown
+RUN go build --trimpath --mod=vendor --buildmode=plugin -ldflags "-X block-server/items.buildCommit=${SOURCE_COMMIT}" -o ./backend.so
 
 # |2| build ts modules with lightweight builder
 FROM node:24-alpine3.21 AS node-builder
