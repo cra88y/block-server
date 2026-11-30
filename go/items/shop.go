@@ -277,7 +277,7 @@ func getAvailableIAPProducts(ctx context.Context, nk runtime.NakamaModule, userI
 		}
 		if p.MinPlayerLevel > 0 {
 			if level < 0 {
-				level = readPlayerLevel(ctx, nk, userID)
+				level = ReadItemLevel(ctx, nk, userID, ProgressionKeyPlayer, 0)
 			}
 			if level < p.MinPlayerLevel {
 				continue
@@ -286,23 +286,6 @@ func getAvailableIAPProducts(ctx context.Context, nk runtime.NakamaModule, userI
 		available = append(available, p)
 	}
 	return available
-}
-
-// readPlayerLevel reads without GetItemProgression, which creates a record when none exists; a catalog read must not write.
-func readPlayerLevel(ctx context.Context, nk runtime.NakamaModule, userID string) int {
-	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
-		Collection: storageCollectionProgression,
-		Key:        ProgressionKeyPlayer + "0",
-		UserID:     userID,
-	}})
-	if err != nil || len(objects) == 0 {
-		return 1
-	}
-	prog, err := UnmarshalJSON[ItemProgression](objects[0].Value)
-	if err != nil {
-		return 1
-	}
-	return prog.Level
 }
 
 // RpcGetShopCatalog returns the current shop state

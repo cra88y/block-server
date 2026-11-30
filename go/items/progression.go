@@ -14,6 +14,24 @@ import (
 
 // Core progression operations
 
+// ReadItemLevel is the read-only counterpart of GetItemProgression, which creates the record when none exists: callers on
+// read paths (the shop catalog) must not write. A missing or unreadable record reads as level 1.
+func ReadItemLevel(ctx context.Context, nk runtime.NakamaModule, userID string, keyPrefix string, itemID uint32) int {
+	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
+		Collection: storageCollectionProgression,
+		Key:        fmt.Sprintf("%s%d", keyPrefix, itemID),
+		UserID:     userID,
+	}})
+	if err != nil || len(objects) == 0 {
+		return 1
+	}
+	prog, err := UnmarshalJSON[ItemProgression](objects[0].Value)
+	if err != nil {
+		return 1
+	}
+	return prog.Level
+}
+
 func GetItemProgression(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger,
 	userID string, keyPrefix string, itemID uint32) (*ItemProgression, error) {
 	key := fmt.Sprintf("%s%d", keyPrefix, itemID)
