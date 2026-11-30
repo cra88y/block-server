@@ -729,8 +729,13 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		pending.AddWalletUpdateWithContext(userID, map[string]int64{"gems": int64(product.Gems)}, "iap_grant", req.ProductID)
 	}
 
+	// Built by the granter itself, so the client's reward ceremony shows exactly what was committed.
+	rewardPayload := notify.NewRewardPayload("iap")
+	if product.Gems > 0 {
+		rewardPayload.Wallet = &notify.WalletDelta{Gems: product.Gems}
+	}
 	mutator := NewInventoryMutator()
-	if err := PrepareGrant(userID, product.Rewards, "iap_grant", req.ProductID, "purchase", pending, mutator, nil); err != nil {
+	if err := PrepareGrant(userID, product.Rewards, "iap_grant", req.ProductID, "purchase", pending, mutator, rewardPayload); err != nil {
 		logger.Error("%s Failed to prepare bundle grant: %v", logPrefix, err)
 		return "", errors.ErrInternalError
 	}
@@ -784,19 +789,6 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		"gems_granted": product.Gems,
 		"environment":  strings.ToLower(purchase.Environment.String()),
 	})
-
-	// 10. Send CodeReward notification
-	// We pass the full merged payload down to the client so UI responds instantly
-	rewardPayload := notify.NewRewardPayload("iap")
-	if pending.Payload != nil {
-		rewardPayload = pending.Payload // Contains the newly granted pets/classes
-	}
-	if product.Gems > 0 {
-		if rewardPayload.Wallet == nil {
-			rewardPayload.Wallet = &notify.WalletDelta{}
-		}
-		rewardPayload.Wallet.Gems += product.Gems
-	}
 
 	if err := notify.SendReward(ctx, nk, userID, rewardPayload); err != nil {
 		logger.Error("%s Failed to send reward notification: %v", logPrefix, err)

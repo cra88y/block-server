@@ -3,6 +3,8 @@ package items
 import (
 	"context"
 	"testing"
+
+	"block-server/notify"
 )
 
 // The sync script runs this as its gate: the embedded config must strict-decode and every reference must resolve.
@@ -63,5 +65,36 @@ func TestCurrencyTotalsInvertsGrant(t *testing.T) {
 	})
 	if got["gems"] != 500 || got["gold"] != 1000 || len(got) != 2 {
 		t.Fatalf("CurrencyTotals = %v", got)
+	}
+}
+
+// The purchase ceremony renders this payload; a bundle whose payload drops its contents shows the buyer nothing.
+func TestIAPGrantPayloadCarriesEveryReward(t *testing.T) {
+	if err := LoadShopData(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range GetShopConfig().IAPProducts {
+		var items, boxes int
+		for _, r := range p.Rewards {
+			switch r.Type {
+			case RewardTypeCurrency:
+			case RewardTypeLootbox:
+				boxes += r.Amount
+			default:
+				items++
+			}
+		}
+		payload := notify.NewRewardPayload("iap")
+		err := PrepareGrant("11111111-1111-4111-8111-111111111111", p.Rewards, "iap_grant", p.ProductID, "purchase", NewPendingWrites(), NewInventoryMutator(), payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotItems := 0
+		if payload.Inventory != nil {
+			gotItems = len(payload.Inventory.Items)
+		}
+		if gotItems != items || len(payload.Lootboxes) != boxes {
+			t.Fatalf("%s payload: %d items, %d boxes; want %d, %d", p.ProductID, gotItems, len(payload.Lootboxes), items, boxes)
+		}
 	}
 }
