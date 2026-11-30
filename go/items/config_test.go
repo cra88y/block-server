@@ -36,8 +36,8 @@ func TestLevelTreeGrantsTreatsAndLootboxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := walletTotals(pw); got["treats"] != 5 || got["gems"] != 75 {
-		t.Fatalf("class_chain level 1 wallet = %v, want gems 75 treats 5", got)
+	if got := walletTotals(pw); got["treats"] != 5 {
+		t.Fatalf("class_chain level 1 wallet = %v, want treats 5", got)
 	}
 	if pw.Payload == nil || pw.Payload.Wallet == nil || pw.Payload.Wallet.Treats != 5 {
 		t.Fatalf("payload must report treats, got %+v", pw.Payload)

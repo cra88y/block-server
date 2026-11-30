@@ -357,7 +357,7 @@
         },
         "gems": {
           "min": 0,
-          "max": 1
+          "max": 0
         },
         "treats": {
           "min": 1,
@@ -393,11 +393,11 @@
         "item_pools": [
           {
             "pool": "backgrounds",
-            "chance": 0.05
+            "chance": 0.15
           },
           {
             "pool": "piece_styles",
-            "chance": 0.1
+            "chance": 1.0
           }
         ]
       }
@@ -415,28 +415,28 @@
     {
       "pool": "shop_piece_styles",
       "price": {
-        "gems": 100
+        "gems": 150
       },
       "rotation_slot": 1
     },
     {
       "pool": "shop_piece_styles",
       "price": {
-        "gems": 100
+        "gems": 150
       },
       "rotation_slot": 2
     },
     {
       "pool": "shop_piece_styles",
       "price": {
-        "gems": 100
+        "gems": 150
       },
       "rotation_slot": 3
     },
     {
       "pool": "shop_piece_styles",
       "price": {
-        "gems": 100
+        "gems": 150
       },
       "rotation_slot": 4
     }
