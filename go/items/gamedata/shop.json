@@ -370,7 +370,7 @@
           },
           {
             "pool": "piece_styles",
-            "chance": 0.1
+            "chance": 0.05
           }
         ]
       }
@@ -393,7 +393,7 @@
         "item_pools": [
           {
             "pool": "backgrounds",
-            "chance": 0.15
+            "chance": 0.35
           },
           {
             "pool": "piece_styles",
