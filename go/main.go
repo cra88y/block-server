@@ -174,13 +174,14 @@ func InitModule(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runti
 		return err
 	}
 
+	// Fail boot like game data: booting with the shop off passes the healthcheck and ships IAP disabled.
 	if err := items.LoadShopData(); err != nil {
-		logger.Warn("Failed to load shop data (shop disabled): %v", err)
-	} else {
-		logger.Info("Loaded shop data: %d items, %d IAP products",
-			len(items.GetShopConfig().ShopItems),
-			len(items.GetShopConfig().IAPProducts))
+		items.LogCriticalAlert(ctx, logger, "Failed to load shop data", err, nil)
+		return err
 	}
+	logger.Info("Loaded shop data: %d items, %d IAP products",
+		len(items.GetShopConfig().ShopItems),
+		len(items.GetShopConfig().IAPProducts))
 	if err := initializer.RegisterRpc("get_shop_catalog", items.RpcGetShopCatalog); err != nil {
 		logger.Error("Unable to register: %v", err)
 		return err
