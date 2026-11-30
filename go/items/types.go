@@ -396,7 +396,16 @@ const (
 	Leaderboard1v1Weekly  = "1v1_weekly"
 )
 
+// AllLeaderboardIDs enumerates every leaderboard so deletion/admin sweeps share a single source of truth.
+var AllLeaderboardIDs = []string{
+	LeaderboardSoloSeason,
+	LeaderboardSoloWeekly,
+	Leaderboard1v1Season,
+	Leaderboard1v1Weekly,
+}
+
 const (
+	metaKeyHasCompletedOnboarding     = "has_completed_onboarding"
 	storageCollectionCompetitiveStats = "competitive_stats"
 	storageKeyStats                   = "stats"
 	storageCollectionMatchHistory     = "match_history"

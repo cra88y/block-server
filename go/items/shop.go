@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"strings"
@@ -181,6 +182,9 @@ type ShopItemResponse struct {
 const (
 	storageCollectionShopHistory  = "shop_history"
 	StorageCollectionIAPPurchases = "iap_purchases"
+	SystemStorageUserID           = ""
+	IAPStatusValidated            = "validated"
+	IAPStatusRevoked              = "revoked"
 )
 
 // IAPPurchaseGrant is stored for dedup and revocation tracking.
@@ -189,7 +193,7 @@ type IAPPurchaseGrant struct {
 	ProductId             string `json:"product_id"`
 	UserId                string `json:"user_id"`
 	Jws                   string `json:"jws"`
-	Status                string `json:"status"` // "validated" | "revoked"
+	Status                string `json:"status"` // IAPStatusValidated | IAPStatusRevoked
 	GrantedAt             int64  `json:"granted_at"`
 	RevokedAt             *int64 `json:"revoked_at,omitempty"`
 }
@@ -210,7 +214,7 @@ type PurchaseLootboxRequest struct {
 	RequestId string `json:"request_id,omitempty"` // Client-generated UUID for idempotency
 }
 
-// PurchaseLogEntry is stored in shop_history collection for audit trail and idempotency.
+// PurchaseLogEntry is stored in shop_history collection for audit trail and atomic idempotency.
 type PurchaseLogEntry struct {
 	RequestId   string         `json:"request_id"`
 	ItemId      string         `json:"item_id"`
@@ -219,6 +223,7 @@ type PurchaseLogEntry struct {
 	Timestamp   int64          `json:"timestamp"`
 	Success     bool           `json:"success"`
 	WalletAfter map[string]int `json:"wallet_after,omitempty"`
+	Lootbox     *Lootbox       `json:"lootbox,omitempty"`
 }
 
 // Fails closed to prevent unauthorized SKU testing during pre-release phases.
@@ -358,15 +363,6 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 		return "", errors.ErrUnmarshal
 	}
 
-	// ── Idempotency check ────────────────────────────────────────────────
-	if req.RequestId != "" {
-		if cached, err := checkPurchaseLog(ctx, nk, logger, userID, req.RequestId); err == nil && cached != nil {
-			logger.Info("Idempotent hit for request %s — returning cached result", req.RequestId)
-			respBytes, _ := json.Marshal(cached)
-			return string(respBytes), nil
-		}
-	}
-
 	// Find the shop item
 	var item *ShopItem
 	var resolvedID, resolvedType string
@@ -384,24 +380,36 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 	}
 
 	if item == nil {
-		return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrItemNotFound)
+		return "", errors.ErrItemNotFound
+	}
+
+	// ── Idempotency check (after resolving item so cross-SKU request_id reuse is rejected) ─
+	if req.RequestId != "" {
+		if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+			if entry.ItemId != resolvedID {
+				return "", errors.ErrInvalidInput
+			}
+			logger.Info("Idempotent hit for request %s — returning cached result", req.RequestId)
+			respBytes, _ := json.Marshal(PurchaseResponse{Success: true, Wallet: entry.WalletAfter})
+			return string(respBytes), nil
+		}
 	}
 
 	if resolvedType == "lootbox" {
-		return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrWrongItemType)
+		return "", errors.ErrWrongItemType
 	}
 
 	// Check ownership
 	ownedItems := getUserOwnedItems(ctx, nk, userID)
 	if isItemOwned(ownedItems, resolvedType, resolvedItemID) {
-		return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrItemAlreadyOwned)
+		return "", errors.ErrItemAlreadyOwned
 	}
 
 	// Check rotation (if applicable)
 	if item.RotationSlot != nil {
 		activeSlots := getActiveRotationSlots()
 		if !isSlotActive(*item.RotationSlot, activeSlots) {
-			return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrItemNotAvailable)
+			return "", errors.ErrItemNotAvailable
 		}
 	}
 
@@ -421,33 +429,27 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 	// Currency deduction
 	if item.Price.Gems > 0 {
 		if wallet["gems"] < int64(item.Price.Gems) {
-			return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrInsufficientGems)
+			return "", errors.ErrInsufficientGems
 		}
 		pending.AddWalletDeductionWithContext(userID, "gems", int64(item.Price.Gems), "shop_purchase", req.ShopItemID)
 	} else if item.Price.Gold > 0 {
 		if wallet["gold"] < int64(item.Price.Gold) {
-			return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrInsufficientGold)
+			return "", errors.ErrInsufficientGold
 		}
 		pending.AddWalletDeductionWithContext(userID, "gold", int64(item.Price.Gold), "shop_purchase", req.ShopItemID)
 	}
 
 	spec, ok2 := NormalizeItemCategory(resolvedType)
 	if !ok2 {
-		return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrInvalidItemType)
+		return "", errors.ErrInvalidItemType
 	}
 	itemPending, err := PrepareItemGrant(ctx, nk, logger, userID, spec.StorageKey, resolvedItemID)
 	if err != nil {
-		return purchaseFail(req.RequestId, userID, nk, logger, errors.ErrInternalError)
+		return "", errors.ErrInternalError
 	}
 	pending.Merge(itemPending)
 
-	// Commit atomically
-	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
-		logger.Error("Purchase commit failed for user %s item %s: %v", userID, resolvedID, err)
-		return "", errors.ErrInternalError
-	}
-
-	// Build post-purchase wallet for client reconciliation
+	// Build post-purchase wallet & atomic OCC idempotency log inside the same MultiUpdate transaction.
 	updatedWallet := map[string]int{
 		"gold": int(wallet["gold"]),
 		"gems": int(wallet["gems"]),
@@ -457,13 +459,33 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 	} else if item.Price.Gold > 0 {
 		updatedWallet["gold"] -= item.Price.Gold
 	}
-
-	// Audit log
-	if req.RequestId != "" {
-		writePurchaseLog(ctx, nk, userID, req.RequestId, resolvedID, item.Price.Gems, item.Price.Gold, true, updatedWallet)
+	if logWrite := buildPurchaseLogWrite(userID, req.RequestId, resolvedID, item.Price.Gems, item.Price.Gold, updatedWallet, nil); logWrite != nil {
+		pending.AddStorageWrite(logWrite)
 	}
 
-	logger.Info("User %s purchased shop item %s", userID, resolvedID)
+	// Commit atomically
+	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
+		var negErr *runtime.WalletNegativeError
+		if stderrors.As(err, &negErr) {
+			if item.Price.Gems > 0 {
+				return "", errors.ErrInsufficientGems
+			}
+			return "", errors.ErrInsufficientGold
+		}
+		if req.RequestId != "" {
+			if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+				if entry.ItemId != resolvedID {
+					return "", errors.ErrInvalidInput
+				}
+				respBytes, _ := json.Marshal(PurchaseResponse{Success: true, Wallet: entry.WalletAfter})
+				return string(respBytes), nil
+			}
+		}
+		logger.Error("Purchase commit failed for actor %s item %s: %v", ResolveAnalyticsUID(userID), resolvedID, err)
+		return "", errors.ErrInternalError
+	}
+
+	logger.Info("Actor %s purchased shop item %s", ResolveAnalyticsUID(userID), resolvedID)
 
 	telemetryData, _ := json.Marshal(map[string]interface{}{
 		"action":       "purchase",
@@ -484,7 +506,7 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 	return string(respBytes), nil
 }
 
-// RpcPurchaseLootbox handles purchasing a lootbox with gems atomically
+// RpcPurchaseLootbox handles purchasing a lootbox with gems atomically and idempotently via RequestId.
 func RpcPurchaseLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 	userID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
 	if !ok {
@@ -494,6 +516,18 @@ func RpcPurchaseLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, 
 	var req PurchaseLootboxRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		return "", errors.ErrUnmarshal
+	}
+
+	expectedItemID := req.Tier + "_lootbox"
+	if req.RequestId != "" {
+		if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+			if entry.ItemId != expectedItemID || entry.Lootbox == nil {
+				return "", errors.ErrInvalidInput
+			}
+			logger.Info("Idempotent hit for lootbox request %s — returning cached lootbox", req.RequestId)
+			respBytes, _ := json.Marshal(entry.Lootbox)
+			return string(respBytes), nil
+		}
 	}
 
 	tierDef, exists := shopConfig.LootboxTiers[req.Tier]
@@ -532,12 +566,29 @@ func RpcPurchaseLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, 
 	}
 	pending.AddStorageWrite(lootboxWrite)
 
+	if logWrite := buildPurchaseLogWrite(userID, req.RequestId, expectedItemID, price, 0, nil, lootbox); logWrite != nil {
+		pending.AddStorageWrite(logWrite)
+	}
+
 	// Commit atomically
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
+		var negErr *runtime.WalletNegativeError
+		if stderrors.As(err, &negErr) {
+			return "", errors.ErrInsufficientGems
+		}
+		if req.RequestId != "" {
+			if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+				if entry.ItemId != expectedItemID || entry.Lootbox == nil {
+					return "", errors.ErrInvalidInput
+				}
+				respBytes, _ := json.Marshal(entry.Lootbox)
+				return string(respBytes), nil
+			}
+		}
 		return "", errors.ErrTransactionFailed
 	}
 
-	logger.Info("User %s purchased %s lootbox for %d gems", userID, req.Tier, price)
+	logger.Info("Actor %s purchased %s lootbox for %d gems", ResolveAnalyticsUID(userID), req.Tier, price)
 
 	telemetryData, _ := json.Marshal(map[string]interface{}{
 		"action":       "purchase",
@@ -576,8 +627,37 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		return "", errors.ErrInvalidInput
 	}
 
-	logPrefix := fmt.Sprintf("[IAP] tx=%s origTx=%s user=%s product=%s",
-		req.TransactionId, req.OriginalTransactionId, userID, req.ProductID)
+	logPrefix := fmt.Sprintf("[IAP] tx=%s origTx=%s actor=%s product=%s",
+		req.TransactionId, req.OriginalTransactionId, ResolveAnalyticsUID(userID), req.ProductID)
+
+	// Verify StoreKit 2 appAccountToken binding before hitting Apple or mutating Nakama's purchase table,
+	// ensuring cross-account / deleted-account receipts return deterministic ErrInvalidInput.
+	parts := strings.Split(req.JwsRepresentation, ".")
+	if len(parts) != 3 {
+		logger.Error("%s Malformed JWS format", logPrefix)
+		return "", errors.ErrInvalidInput
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		logger.Error("%s Failed to base64 decode JWS payload: %v", logPrefix, err)
+		return "", errors.ErrInvalidInput
+	}
+
+	var providerPayload struct {
+		AppAccountToken       string `json:"appAccountToken"`
+		OriginalTransactionId string `json:"originalTransactionId"`
+	}
+	if err := json.Unmarshal(payloadBytes, &providerPayload); err != nil {
+		logger.Error("%s Failed to decode Apple provider payload: %v", logPrefix, err)
+		return "", errors.ErrInvalidInput
+	}
+	if providerPayload.AppAccountToken == "" || !strings.EqualFold(providerPayload.AppAccountToken, userID) {
+		LogCriticalAlert(ctx, logger, fmt.Sprintf("%s CRITICAL: Identity Binding failure!", logPrefix), nil, map[string]interface{}{
+			"appAccountToken": providerPayload.AppAccountToken,
+			"userID":          userID,
+		})
+		return "", errors.ErrInvalidInput
+	}
 
 	if !isIAPEnabledForUser(ctx, nk, userID) {
 		logger.Warn("%s Purchase blocked: IAP freeze active", logPrefix)
@@ -612,35 +692,6 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		return "", errors.ErrInvalidInput
 	}
 
-	// Verify cryptographic appAccountToken from Apple's decoded JWT payload matches the session user.
-	// Prevents cross-account receipt injection where User A purchases and User B claims.
-	parts := strings.Split(req.JwsRepresentation, ".")
-	if len(parts) != 3 {
-		logger.Error("%s Malformed JWS format", logPrefix)
-		return "", errors.ErrInvalidInput
-	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
-	if err != nil {
-		logger.Error("%s Failed to base64 decode JWS payload: %v", logPrefix, err)
-		return "", errors.ErrInvalidInput
-	}
-
-	var providerPayload struct {
-		AppAccountToken       string `json:"appAccountToken"`
-		OriginalTransactionId string `json:"originalTransactionId"`
-	}
-	if err := json.Unmarshal(payloadBytes, &providerPayload); err != nil {
-		logger.Error("%s Failed to decode Apple provider payload: %v", logPrefix, err)
-		return "", errors.ErrInvalidInput
-	}
-	if providerPayload.AppAccountToken == "" || !strings.EqualFold(providerPayload.AppAccountToken, userID) {
-		LogCriticalAlert(ctx, logger, fmt.Sprintf("%s CRITICAL: Identity Binding failure!", logPrefix), nil, map[string]interface{}{
-			"appAccountToken": providerPayload.AppAccountToken,
-			"userID":          userID,
-		})
-		return "", errors.ErrInvalidInput
-	}
-
 	verifiedOrigTxId := providerPayload.OriginalTransactionId
 	if verifiedOrigTxId == "" {
 		verifiedOrigTxId = purchase.TransactionId
@@ -653,20 +704,12 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		return "", errors.ErrInvalidInput
 	}
 
-	// Absolute idempotency: storage record presence indicates full grant completion.
-	// If Nakama's purchase table recorded SeenBefore but the storage grant is absent,
-	// a crash occurred between Apple receipt ingestion and DB grant; proceed safely to complete it.
-	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
-		Collection: StorageCollectionIAPPurchases,
-		Key:        verifiedOrigTxId,
-		UserID:     userID,
-	}})
-	if err == nil && len(objects) > 0 {
-		var existing IAPPurchaseGrant
-		if jsonErr := json.Unmarshal([]byte(objects[0].Value), &existing); jsonErr == nil && existing.Status == "validated" {
-			logger.Info("%s Dedup hit — returning success (Already granted)", logPrefix)
-			return `{"success":true}`, nil
-		}
+	// Absolute idempotency: check prior grant status before attempting an OCC insert lock.
+	// - "validated": already granted; short-circuit with success so StoreKit finishes cleanly.
+	// - "revoked": refunded/clawed back; return deterministic ErrInvalidInput (Rejected) so client finishes cleanly
+	//   instead of failing the Version:"*" insert lock in an infinite TransientError retry storm.
+	if respStr, retErr, handled := checkExistingIAPGrant(ctx, nk, logger, userID, verifiedOrigTxId, logPrefix); handled {
+		return respStr, retErr
 	}
 
 	// In StoreKit 2 JWS, unrevoked purchases yield RevocationDate == 0 -> Unix(0,0), which has Seconds == 0.
@@ -731,7 +774,7 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 		ProductId:             req.ProductID,
 		UserId:                userID,
 		Jws:                   req.JwsRepresentation,
-		Status:                "validated",
+		Status:                IAPStatusValidated,
 		GrantedAt:             time.Now().UnixMilli(),
 	}
 	grantBytes, _ := json.Marshal(grant)
@@ -746,8 +789,11 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	})
 
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
+		if respStr, retErr, handled := checkExistingIAPGrant(ctx, nk, logger, userID, verifiedOrigTxId, logPrefix); handled {
+			return respStr, retErr
+		}
 		LogCriticalAlert(ctx, logger, fmt.Sprintf("%s Failed to commit atomic IAP grant", logPrefix), err, map[string]interface{}{
-			"userID": userID,
+			"actor": ResolveAnalyticsUID(userID),
 		})
 		return "", errors.ErrInternalError
 	}
@@ -910,67 +956,80 @@ func getNextRotationTime() int64 {
 
 // ── Purchase audit & idempotency helpers ─────────────────────────────────────
 
-// checkPurchaseLog reads a previously processed purchase from storage.
-// Returns the cached PurchaseResponse if found, nil if not.
-func checkPurchaseLog(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger, userID, requestId string) (*PurchaseResponse, error) {
+// checkExistingIAPGrant replays an already committed validated or revoked IAP grant cleanly.
+func checkExistingIAPGrant(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger, userID, origTxID, logPrefix string) (string, error, bool) {
+	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
+		Collection: StorageCollectionIAPPurchases,
+		Key:        origTxID,
+		UserID:     userID,
+	}})
+	if err != nil || len(objects) == 0 {
+		return "", nil, false
+	}
+
+	var existing IAPPurchaseGrant
+	if jsonErr := json.Unmarshal([]byte(objects[0].Value), &existing); jsonErr != nil {
+		return "", nil, false
+	}
+
+	switch existing.Status {
+	case IAPStatusValidated:
+		logger.Info("%s Dedup hit — returning success (Already granted)", logPrefix)
+		return `{"success":true}`, nil, true
+	case IAPStatusRevoked:
+		logger.Warn("%s Grant already revoked — returning deterministic rejection", logPrefix)
+		return "", errors.ErrInvalidInput, true
+	default:
+		return "", nil, false
+	}
+}
+
+// checkPurchaseLogEntry reads a previously committed purchase log entry from storage.
+func checkPurchaseLogEntry(ctx context.Context, nk runtime.NakamaModule, userID, requestId string) *PurchaseLogEntry {
 	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
 		Collection: storageCollectionShopHistory,
 		Key:        requestId,
 		UserID:     userID,
 	}})
 	if err != nil || len(objects) == 0 {
-		return nil, err
+		return nil
 	}
 
 	var entry PurchaseLogEntry
-	if err := json.Unmarshal([]byte(objects[0].Value), &entry); err != nil {
-		return nil, err
+	if err := json.Unmarshal([]byte(objects[0].Value), &entry); err != nil || !entry.Success {
+		return nil
 	}
-
-	if !entry.Success {
-		return nil, fmt.Errorf("cached purchase was a failure")
-	}
-
-	return &PurchaseResponse{
-		Success: true,
-		Wallet:  entry.WalletAfter,
-	}, nil
+	return &entry
 }
 
-// writePurchaseLog stores a purchase record for audit trail and idempotency.
-func writePurchaseLog(ctx context.Context, nk runtime.NakamaModule, userID, requestId, itemId string, priceGems, priceGold int, success bool, wallet map[string]int) {
+// buildPurchaseLogWrite creates an OCC insert-only StorageWrite for atomic PendingWrites idempotency.
+func buildPurchaseLogWrite(userID, requestId, itemId string, priceGems, priceGold int, wallet map[string]int, lootbox *Lootbox) *runtime.StorageWrite {
+	if requestId == "" {
+		return nil
+	}
 	entry := PurchaseLogEntry{
 		RequestId:   requestId,
 		ItemId:      itemId,
 		PriceGems:   priceGems,
 		PriceGold:   priceGold,
 		Timestamp:   time.Now().UnixMilli(),
-		Success:     success,
+		Success:     true,
 		WalletAfter: wallet,
+		Lootbox:     lootbox,
 	}
-
 	entryBytes, err := json.Marshal(entry)
 	if err != nil {
-		return
+		return nil
 	}
-
-	// Non-persistent (permission write = owner only, no read for others)
-	_, _ = nk.StorageWrite(ctx, []*runtime.StorageWrite{{
+	return &runtime.StorageWrite{
 		Collection:      storageCollectionShopHistory,
 		Key:             requestId,
 		UserID:          userID,
 		Value:           string(entryBytes),
-		PermissionRead:  0, // Owner only
-		PermissionWrite: 0, // Owner only
-	}})
-}
-
-// purchaseFail returns an error response and writes a failed audit log if requestId is present.
-func purchaseFail(requestId, userID string, nk runtime.NakamaModule, logger runtime.Logger, err error) (string, error) {
-	if requestId != "" {
-		writePurchaseLog(context.Background(), nk, userID, requestId, "", 0, 0, false, nil)
+		Version:         "*", // Fail commit if requestId was already inserted concurrently
+		PermissionRead:  0,
+		PermissionWrite: 0,
 	}
-	return "", err
 }
 
 // ── Revocation Handling ───────────────────────────────────────────────────────────
@@ -978,17 +1037,27 @@ func purchaseFail(requestId, userID string, nk runtime.NakamaModule, logger runt
 // RevokeIAPPurchaseInternal performs transactional revocation across storage and wallet.
 // Called by RpcRevokeIAPPurchase (client StoreKit 2 report) and HandleAppleS2SWebhook (Apple server event).
 func RevokeIAPPurchaseInternal(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, userID, origTxID, reason string) error {
-	logPrefix := fmt.Sprintf("[IAP-REVOKE] origTx=%s user=%s", origTxID, userID)
+	logPrefix := fmt.Sprintf("[IAP-REVOKE] origTx=%s actor=%s", origTxID, ResolveAnalyticsUID(userID))
 
-	// Read grant record
+	// Read grant record (falling back to system-owned anonymized ledger for deleted accounts).
 	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
 		Collection: StorageCollectionIAPPurchases,
 		Key:        origTxID,
 		UserID:     userID,
 	}})
+	isAnonymized := false
 	if err != nil || len(objects) == 0 {
-		logger.Warn("%s Unknown grant — no-op", logPrefix)
-		return nil // Not an error
+		anonObjs, anonErr := nk.StorageRead(ctx, []*runtime.StorageRead{{
+			Collection: StorageCollectionIAPPurchases,
+			Key:        origTxID,
+			UserID:     SystemStorageUserID,
+		}})
+		if anonErr != nil || len(anonObjs) == 0 {
+			logger.Warn("%s Unknown grant — no-op", logPrefix)
+			return nil
+		}
+		objects = anonObjs
+		isAnonymized = true
 	}
 
 	var grant IAPPurchaseGrant
@@ -996,17 +1065,38 @@ func RevokeIAPPurchaseInternal(ctx context.Context, logger runtime.Logger, db *s
 		return fmt.Errorf("corrupt grant record: %w", err)
 	}
 
-	if grant.Status == "revoked" {
+	if grant.Status == IAPStatusRevoked {
 		logger.Info("%s Already revoked", logPrefix)
 		return nil // Idempotent
 	}
 
-	// Update grant record
 	now := time.Now().UnixMilli()
-	grant.Status = "revoked"
+	grant.Status = IAPStatusRevoked
 	grant.RevokedAt = &now
-
 	grantBytes, _ := json.Marshal(grant)
+
+	if isAnonymized {
+		// Deleted accounts have no Nakama user/wallet/inventory left; mark the anonymized audit row revoked cleanly.
+		if _, wErr := nk.StorageWrite(ctx, []*runtime.StorageWrite{{
+			Collection:      StorageCollectionIAPPurchases,
+			Key:             origTxID,
+			UserID:          SystemStorageUserID,
+			Value:           string(grantBytes),
+			PermissionRead:  0,
+			PermissionWrite: 0,
+			Version:         objects[0].Version,
+		}}); wErr != nil {
+			return errors.ErrInternalError
+		}
+		EmitServerTelemetry(logger, userID, "iap_revocation", map[string]interface{}{
+			"product_id":   grant.ProductId,
+			"gems_revoked": 0,
+			"reason":       reason,
+			"anonymized":   true,
+		})
+		logger.Info("%s Revoked anonymized ledger entry: reason=%s", logPrefix, reason)
+		return nil
+	}
 
 	var product *IAPProduct
 	for _, p := range shopConfig.IAPProducts {
@@ -1159,4 +1249,66 @@ func RpcRevokeIAPPurchase(ctx context.Context, logger runtime.Logger, db *sql.DB
 	}
 
 	return `{"success":true}`, nil
+}
+
+// anonymizeIAPPurchasesForUser migrates user-owned IAP grant records into system storage
+// keyed by OriginalTransactionId with PII stripped, preserving tax and late S2S refund traceability.
+func anonymizeIAPPurchasesForUser(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, userID string) error {
+	if nk == nil {
+		return nil
+	}
+
+	cursor := ""
+	for {
+		objects, nextCursor, err := nk.StorageList(ctx, userID, userID, StorageCollectionIAPPurchases, 100, cursor)
+		if err != nil {
+			return fmt.Errorf("list iap_purchases: %w", err)
+		}
+
+		var writes []*runtime.StorageWrite
+		var deletes []*runtime.StorageDelete
+		for _, obj := range objects {
+			var grant IAPPurchaseGrant
+			if jsonErr := json.Unmarshal([]byte(obj.Value), &grant); jsonErr != nil {
+				grant = IAPPurchaseGrant{OriginalTransactionId: obj.Key}
+			}
+			if grant.OriginalTransactionId == "" {
+				grant.OriginalTransactionId = obj.Key
+			}
+			grant.UserId = ""
+			grant.Jws = ""
+
+			valBytes, _ := json.Marshal(grant)
+			writes = append(writes, &runtime.StorageWrite{
+				Collection:      StorageCollectionIAPPurchases,
+				Key:             grant.OriginalTransactionId,
+				UserID:          SystemStorageUserID,
+				Value:           string(valBytes),
+				PermissionRead:  0,
+				PermissionWrite: 0,
+			})
+			deletes = append(deletes, &runtime.StorageDelete{
+				Collection: StorageCollectionIAPPurchases,
+				Key:        obj.Key,
+				UserID:     userID,
+			})
+		}
+
+		if len(writes) > 0 {
+			if _, err := nk.StorageWrite(ctx, writes); err != nil {
+				return fmt.Errorf("write anonymized iap_purchases: %w", err)
+			}
+		}
+		if len(deletes) > 0 {
+			if err := nk.StorageDelete(ctx, deletes); err != nil {
+				return fmt.Errorf("delete user iap_purchases: %w", err)
+			}
+		}
+
+		if nextCursor == "" {
+			break
+		}
+		cursor = nextCursor
+	}
+	return nil
 }

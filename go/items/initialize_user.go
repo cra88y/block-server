@@ -31,6 +31,8 @@ func InitializeUser(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 	userID, _ := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
 
 	if !out.Created {
+		EnsureAnalyticsUID(ctx, db, nk, logger, userID)
+
 		// The Watermark Check: Migrates old accounts to the latest starter pack
 		configVersion := GetStarterPack().Version
 		meta, err := GetAccountMetadata(ctx, nk, logger, userID)
@@ -44,29 +46,30 @@ func InitializeUser(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 		return nil
 	}
 
-	username, _ := ctx.Value(runtime.RUNTIME_CTX_USERNAME).(string)
-
-	// Anchor authoritative event to prevent spoofed client metrics.
-	EmitServerTelemetry(logger, userID, "account_created", map[string]interface{}{
-		"username": username,
-	})
+	// Mint severed analytics_uid before emitting account_created and persist via OCC storage below.
+	analyticsUID := newUUIDv4()
+	CacheAnalyticsUID(userID, analyticsUID)
 
 	metadata := map[string]interface{}{
-		"has_completed_onboarding": false,
+		metaKeyHasCompletedOnboarding: false,
 	}
 	if err := nk.AccountUpdateId(ctx, userID, "", metadata, "", "", "", "", ""); err != nil {
 		logger.Error("Failed to update account metadata during initialization: %v", err)
 		return err
 	}
 
+	// Anchor authoritative event without exposing Game Center username/PII in R2 analytics.
+	EmitServerTelemetry(logger, userID, "account_created", map[string]interface{}{})
+
 	// Batch atomic writes to ensure safe ACID commit
 	pending := NewPendingWrites()
+	pending.AddStorageWrite(buildAnalyticsUIDWrite(userID, analyticsUID))
 
 	// Initial grant for new economy loop
 	walletChangeset := map[string]int64{
-		"gold":      500,
-		"gems":      100,
-		"treats":    1,
+		"gold":   500,
+		"gems":   100,
+		"treats": 1,
 	}
 	pending.AddWalletUpdateWithContext(userID, walletChangeset, "account_init", "starter_pack")
 
@@ -206,7 +209,7 @@ func MigrateStarterPack(ctx context.Context, nk runtime.NakamaModule, logger run
 	}
 
 	mutator := NewInventoryMutator()
-	
+
 	hasItem := func(slice []uint32, item uint32) bool {
 		for _, v := range slice {
 			if v == item {
@@ -251,7 +254,7 @@ func MigrateStarterPack(ctx context.Context, nk runtime.NakamaModule, logger run
 			return err
 		}
 		logger.WithFields(map[string]interface{}{
-			"user": userID,
+			"user":        userID,
 			"old_version": currentVersion,
 			"new_version": newVersion,
 		}).Info("Migrated starter pack items successfully")
@@ -264,4 +267,3 @@ func MigrateStarterPack(ctx context.Context, nk runtime.NakamaModule, logger run
 
 	return nil
 }
-

@@ -18,48 +18,30 @@ const (
 )
 
 func RegisterSessionEvents(db *sql.DB, nk runtime.NakamaModule, initializer runtime.Initializer) error {
-	if err := initializer.RegisterEventSessionStart(eventSessionStartFunc(nk)); err != nil {
+	if err := initializer.RegisterEventSessionStart(eventSessionStartFunc(db, nk)); err != nil {
 		return err
 	}
-	if err := initializer.RegisterEventSessionEnd(eventSessionEndFunc(db)); err != nil {
+	if err := initializer.RegisterEventSessionEnd(eventSessionEndFunc()); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-// eventSessionEndFunc stamps last_online_time_unix on disconnect. 1s deadline guards against reconnect storms.
-func eventSessionEndFunc(db *sql.DB) func(context.Context, runtime.Logger, *api.Event) {
+// eventSessionEndFunc evicts hot UID cache on disconnect without mutating users.metadata.
+func eventSessionEndFunc() func(context.Context, runtime.Logger, *api.Event) {
 	return func(ctx context.Context, logger runtime.Logger, evt *api.Event) {
 		userID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
 		if !ok {
 			logger.Error("context did not contain user ID.")
 			return
 		}
-
-		// Restrict the time allowed with the DB operation so we can fail fast in a stampeding herd scenario.
-		ctx2, cancel := context.WithTimeout(ctx, 1*time.Second)
-		defer cancel()
-		query := `
-UPDATE
-    users AS u
-SET
-    metadata
-        = u.metadata
-        || jsonb_build_object('last_online_time_unix', extract('epoch' FROM now())::BIGINT)
-WHERE
-    id = $1;
-`
-		_, err := db.ExecContext(ctx2, query, userID)
-		if err != nil && err != context.DeadlineExceeded {
-			logger.WithField("err", err).Error("db.ExecContext last online update error.")
-			return
-		}
+		items.EvictAnalyticsUID(userID)
 	}
 }
 
 // eventSessionStartFunc verifies progression and kicks duplicate sessions.
-func eventSessionStartFunc(nk runtime.NakamaModule) func(context.Context, runtime.Logger, *api.Event) {
+func eventSessionStartFunc(db *sql.DB, nk runtime.NakamaModule) func(context.Context, runtime.Logger, *api.Event) {
 	return func(ctx context.Context, logger runtime.Logger, evt *api.Event) {
 
 		userID, err := items.GetUserIDFromContext(ctx, logger)
@@ -67,6 +49,9 @@ func eventSessionStartFunc(nk runtime.NakamaModule) func(context.Context, runtim
 			logger.WithField("err", err).Error("Error getting UserID")
 			return
 		}
+
+		// Warm/backfill severed analytics_uid for cached-JWT resumes that bypass AfterAuthorize*.
+		items.EnsureAnalyticsUID(ctx, db, nk, logger, userID)
 
 		// DO NOT add GiveAllItemsToUser here. Dev convenience only.
 		// New-user item grants belong in initialize_user.go, guarded by out.Created.

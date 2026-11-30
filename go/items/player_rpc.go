@@ -31,13 +31,13 @@ func RpcCompleteOnboarding(ctx context.Context, logger runtime.Logger, db *sql.D
 		metadata = make(map[string]interface{})
 	}
 
-	if val, ok := metadata["has_completed_onboarding"]; ok {
+	if val, ok := metadata[metaKeyHasCompletedOnboarding]; ok {
 		if completed, ok := val.(bool); ok && completed {
 			return `{"success": true, "message": "Already completed"}`, nil
 		}
 	}
 
-	metadata["has_completed_onboarding"] = true
+	metadata[metaKeyHasCompletedOnboarding] = true
 	if err := nk.AccountUpdateId(ctx, userID, "", metadata, "", "", "", "", ""); err != nil {
 		return "", err
 	}
@@ -964,9 +964,8 @@ func RpcClaimProgressionReward(ctx context.Context, logger runtime.Logger, db *s
 		return "", errors.ErrPrepareFailed
 	}
 
-	invPending, err := mutator.CompileWrites(ctx, nk, logger, userID)
-	if err == nil && invPending != nil {
-		pending.Merge(invPending)
+	if err := mergeCompiledInventoryWrites(ctx, nk, logger, userID, mutator, pending); err != nil {
+		return "", err
 	}
 
 	rewardFound := false
@@ -1244,9 +1243,8 @@ func RpcClaimAllProgressionRewards(ctx context.Context, logger runtime.Logger, d
 		}
 	}
 
-	invPending, err := mutator.CompileWrites(ctx, nk, logger, userID)
-	if err == nil && invPending != nil {
-		pending.Merge(invPending)
+	if err := mergeCompiledInventoryWrites(ctx, nk, logger, userID, mutator, pending); err != nil {
+		return "", err
 	}
 
 	var updatedTierStates map[string]notify.TierState
@@ -1486,45 +1484,83 @@ func RpcDeleteAccount(ctx context.Context, logger runtime.Logger, db *sql.DB, nk
 		return "", errors.ErrNoUserIdFound
 	}
 
-	// Wipe all user storage collections
-	collections := []string{
-		storageCollectionInventory,
-		storageCollectionEquipment,
-		storageCollectionProgression,
-		storageCollectionShopHistory,
-		"daily_drops",
+	if err := deleteAccountInternal(ctx, logger, db, nk, userID); err != nil {
+		return "", err
 	}
 
-	for _, col := range collections {
-		objects, _, err := nk.StorageList(ctx, userID, userID, col, 100, "")
-		if err != nil {
-			logger.Warn("Failed to list storage for collection %s during account deletion: %v", col, err)
-			continue
-		}
+	return "{}", nil
+}
 
-		var deletes []*runtime.StorageDelete
-		for _, o := range objects {
-			deletes = append(deletes, &runtime.StorageDelete{
-				Collection: col,
-				Key:        o.Key,
-				UserID:     userID,
-			})
-		}
+func deleteAccountInternal(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, userID string) error {
+	severedID := EnsureAnalyticsUID(ctx, db, nk, logger, userID)
 
+	// 1. Preserve statutory financial/refund audit trail severed from PII under system NilUserID.
+	if err := anonymizeIAPPurchasesForUser(ctx, logger, nk, userID); err != nil {
+		logger.Error("Failed to anonymize IAP ledger during account deletion: %v", err)
+		return errors.ErrInternalError
+	}
+
+	// 2. Remove public leaderboard entries before deleting the user record.
+	for _, boardID := range AllLeaderboardIDs {
+		if err := nk.LeaderboardRecordDelete(ctx, boardID, userID); err != nil {
+			logger.Warn("Failed to delete leaderboard %s record during account deletion: %v", boardID, err)
+		}
+	}
+
+	// 3. Remove all user storage (including system/analytics_uid) via Nakama runtime before AccountDeleteId.
+	cursor := ""
+	for {
+		objs, nextCursor, listErr := nk.StorageList(ctx, userID, userID, "", 100, cursor)
+		if listErr != nil {
+			logger.Error("Failed to list user storage during erasure: %v", listErr)
+			return errors.ErrInternalError
+		}
+		if len(objs) == 0 {
+			break
+		}
+		deletes := make([]*runtime.StorageDelete, 0, len(objs))
+		for _, o := range objs {
+			deletes = append(deletes, &runtime.StorageDelete{Collection: o.Collection, Key: o.Key, UserID: userID})
+		}
 		if len(deletes) > 0 {
 			if err := nk.StorageDelete(ctx, deletes); err != nil {
-				logger.Warn("Failed to delete storage objects in collection %s: %v", col, err)
+				logger.Error("Failed user storage erasure: %v", err)
+				return errors.ErrInternalError
 			}
+		}
+		if nextCursor == "" {
+			break
+		}
+		cursor = nextCursor
+	}
+
+	// Purge expired weekly leaderboard buckets that Nakama's LeaderboardRecordDelete and AccountDeleteId FKs miss.
+	if db != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM leaderboard_record WHERE owner_id = $1`, userID); err != nil {
+			logger.Error("Failed SQL leaderboard_record erasure: %v", err)
+			return errors.ErrInternalError
 		}
 	}
 
-	// iap_purchases: anonymize, not delete (v1 acceptable to wipe for pre-revenue TestFlight)
-
+	// 4. Hard-delete Nakama account (users, devices, edges, notifications, storage cascade).
 	if err := nk.AccountDeleteId(ctx, userID, false); err != nil {
 		logger.Error("Failed to delete Nakama account: %v", err)
-		return "", errors.ErrInternalError
+		return errors.ErrInternalError
 	}
 
-	logger.Info("Account %s successfully deleted, memory scrubbed.", userID)
-	return "{}", nil
+	EvictAnalyticsUID(userID)
+	logger.Info("Account deleted and analytics bridge severed (%s).", severedID)
+	return nil
+}
+
+func mergeCompiledInventoryWrites(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger, userID string, mutator *InventoryMutator, pending *PendingWrites) error {
+	invPending, err := mutator.CompileWrites(ctx, nk, logger, userID)
+	if err != nil {
+		logger.Error("Failed to compile progression claim writes: %v", err)
+		return errors.ErrInternalError
+	}
+	if invPending != nil {
+		pending.Merge(invPending)
+	}
+	return nil
 }

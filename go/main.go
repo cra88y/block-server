@@ -42,6 +42,7 @@ func InitModule(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runti
 		items.LeaderboardSoloSeason, items.LeaderboardSoloWeekly,
 		items.Leaderboard1v1Season, items.Leaderboard1v1Weekly)
 
+	items.InitTelemetryRuntime(db, nk)
 	items.StartAttributionWorkers(logger, nk)
 	items.InitAttributionQueue(ctx, logger, nk)
 

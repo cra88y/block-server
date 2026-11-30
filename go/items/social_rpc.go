@@ -38,9 +38,7 @@ func RpcSendGameInvite(
 	var req GameInviteRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		logger.WithFields(map[string]interface{}{
-			"sender":  senderID,
-			"payload": payload,
-			"error":   err.Error(),
+			"error": err.Error(),
 		}).Error("send_game_invite: unmarshal failed")
 		return "", blockerrors.ErrUnmarshal
 	}
@@ -55,12 +53,28 @@ func RpcSendGameInvite(
 		return "", blockerrors.ErrInvalidInput // can't invite yourself
 	}
 
-	// ── Validate target exists ────────────────────────────────────────────────
-	targets, err := nk.UsersGetId(ctx, []string{req.TargetUserID}, nil)
-	if err != nil || len(targets) == 0 {
+	// ── Batch resolve target existence + sender display name ─────────────────
+	users, err := nk.UsersGetId(ctx, []string{req.TargetUserID, senderID}, nil)
+	targetFound := false
+	senderName := senderID
+	if err == nil {
+		for _, u := range users {
+			switch u.Id {
+			case req.TargetUserID:
+				targetFound = true
+			case senderID:
+				if u.DisplayName != "" {
+					senderName = u.DisplayName
+				} else if u.Username != "" {
+					senderName = u.Username
+				}
+			}
+		}
+	}
+	if err != nil || !targetFound {
 		logger.WithFields(map[string]interface{}{
-			"sender": senderID,
-			"target": req.TargetUserID,
+			"sender": ResolveAnalyticsUID(senderID),
+			"target": ResolveAnalyticsUID(req.TargetUserID),
 		}).Warn("send_game_invite: target user not found")
 		return "", blockerrors.ErrInvalidInviteTarget
 	}
@@ -77,7 +91,7 @@ func RpcSendGameInvite(
 		if json.Unmarshal([]byte(activeMatchObjs[0].Value), &activeMatch) == nil {
 			if activeMatch.MatchID != req.MatchID {
 				logger.WithFields(map[string]interface{}{
-					"sender":           senderID,
+					"sender":           ResolveAnalyticsUID(senderID),
 					"claimed_match_id": req.MatchID,
 					"active_match_id":  activeMatch.MatchID,
 				}).Warn("send_game_invite: match_id mismatch — sender not in claimed match")
@@ -104,26 +118,17 @@ func RpcSendGameInvite(
 		if len(staleIDs) > 0 {
 			if delErr := nk.NotificationsDeleteId(ctx, req.TargetUserID, staleIDs); delErr != nil {
 				logger.WithFields(map[string]interface{}{
-					"sender": senderID, "target": req.TargetUserID,
+					"sender": ResolveAnalyticsUID(senderID), "target": ResolveAnalyticsUID(req.TargetUserID),
 				}).Warn("send_game_invite: failed to clear stale challenge notifications")
 			} else {
 				logger.WithFields(map[string]interface{}{
-					"sender": senderID, "target": req.TargetUserID, "cleared": len(staleIDs),
+					"sender": ResolveAnalyticsUID(senderID), "target": ResolveAnalyticsUID(req.TargetUserID), "cleared": len(staleIDs),
 				}).Info("send_game_invite: cleared stale challenge notifications")
 			}
 		}
 	}
 
-	// ── Resolve sender display name ───────────────────────────────────────────
-	senderName := senderID
-	senders, err := nk.UsersGetId(ctx, []string{senderID}, nil)
-	if err == nil && len(senders) > 0 {
-		if senders[0].DisplayName != "" {
-			senderName = senders[0].DisplayName
-		} else if senders[0].Username != "" {
-			senderName = senders[0].Username
-		}
-	}
+	// senderName already resolved in the batched UsersGetId call above.
 
 	// ── Send notification ─────────────────────────────────────────────────────
 	// CROSS-REPO CONTRACT: CodeSocial(5) matches ServerNotifyCode.Social.
@@ -188,9 +193,7 @@ func RpcCancelGameInvite(
 	var req CancelInviteRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		logger.WithFields(map[string]interface{}{
-			"sender":  senderID,
-			"payload": payload,
-			"error":   err.Error(),
+			"error": err.Error(),
 		}).Error("cancel_game_invite: unmarshal failed")
 		return "", blockerrors.ErrUnmarshal
 	}

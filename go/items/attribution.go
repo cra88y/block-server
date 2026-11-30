@@ -351,6 +351,11 @@ func persistQueueItem(ctx context.Context, logger runtime.Logger, nk runtime.Nak
 }
 
 func finalizeAttribution(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, userID string, record UserAttributionRecord) {
+	// Guard against in-flight Apple AdServices responses landing after account deletion.
+	if account, err := nk.AccountGetId(ctx, userID); err != nil || account == nil {
+		return
+	}
+
 	recordBytes, err := json.Marshal(record)
 	if err != nil {
 		logger.Error("Failed to marshal UserAttributionRecord for %s: %v", userID, err)

@@ -2,15 +2,232 @@ package items
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"block-server/errors"
 
 	"github.com/heroiclabs/nakama-common/runtime"
 )
+
+const (
+	metaKeyAnalyticsUID        = "analytics_uid"
+	storageCollectionSystem    = "system"
+	storageKeyAnalyticsUID     = "analytics_uid"
+	deletedAnalyticsPrefix     = "del_"
+	analyticsSystemActor       = "system"
+	analyticsUnknownActor      = "Unknown"
+	analyticsUIDCacheCapPerGen = 50_000
+)
+
+type boundedUIDCache struct {
+	mu   sync.RWMutex
+	cap  int
+	curr map[string]string
+	prev map[string]string
+}
+
+func newBoundedUIDCache(capPerGen int) *boundedUIDCache {
+	return &boundedUIDCache{
+		cap:  capPerGen,
+		curr: make(map[string]string),
+		prev: make(map[string]string),
+	}
+}
+
+func (c *boundedUIDCache) Load(userID string) (string, bool) {
+	c.mu.RLock()
+	if v, ok := c.curr[userID]; ok {
+		c.mu.RUnlock()
+		return v, true
+	}
+	_, inPrev := c.prev[userID]
+	c.mu.RUnlock()
+	if !inPrev {
+		return "", false
+	}
+
+	// Re-verify inside Lock so a concurrent Delete (account erasure) cannot be resurrected.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v, ok := c.curr[userID]; ok {
+		return v, true
+	}
+	v, ok := c.prev[userID]
+	if !ok {
+		return "", false
+	}
+	if len(c.curr) >= c.cap {
+		c.prev = c.curr
+		c.curr = make(map[string]string, c.cap/4)
+	}
+	c.curr[userID] = v
+	return v, true
+}
+
+func (c *boundedUIDCache) Store(userID, uid string) {
+	if userID == "" || uid == "" {
+		return
+	}
+	c.mu.Lock()
+	if len(c.curr) >= c.cap {
+		c.prev = c.curr
+		c.curr = make(map[string]string, c.cap/4)
+	}
+	c.curr[userID] = uid
+	c.mu.Unlock()
+}
+
+func (c *boundedUIDCache) Delete(userID string) {
+	if userID == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.curr, userID)
+	delete(c.prev, userID)
+	c.mu.Unlock()
+}
+
+var (
+	telemetryNK       runtime.NakamaModule
+	analyticsUIDCache = newBoundedUIDCache(analyticsUIDCacheCapPerGen) // 2-gen bounded severed analytics UUIDv4 map
+	payloadUserIDKeys = []string{"from_user_id", "to_user_id", "FromUserId", "ToUserId", "reporter_id", "opponent_id", "winner_id", "loser_id", "userID", "user_id"}
+)
+
+// InitTelemetryRuntime binds the Nakama runtime handle once so server-authoritative telemetry can resolve
+// severed analytics IDs cleanly without hot-path Postgres SQL.
+func InitTelemetryRuntime(_ *sql.DB, nk runtime.NakamaModule) {
+	telemetryNK = nk
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("anon-%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func anonymizedDeletedID(userID string) string {
+	sum := sha256.Sum256([]byte("deleted:" + userID))
+	return deletedAnalyticsPrefix + hex.EncodeToString(sum[:8])
+}
+
+func isUnmappedAnalyticsActor(userID string) bool {
+	return userID == "" || userID == analyticsSystemActor || strings.EqualFold(userID, analyticsUnknownActor)
+}
+
+func CacheAnalyticsUID(userID, analyticsUID string) {
+	if userID != "" && analyticsUID != "" {
+		analyticsUIDCache.Store(userID, analyticsUID)
+	}
+}
+
+func EvictAnalyticsUID(userID string) {
+	if userID != "" {
+		analyticsUIDCache.Delete(userID)
+	}
+}
+
+type analyticsUIDRecord struct {
+	AnalyticsUID string `json:"analytics_uid"`
+}
+
+func buildAnalyticsUIDWrite(userID, analyticsUID string) *runtime.StorageWrite {
+	val, _ := json.Marshal(analyticsUIDRecord{AnalyticsUID: analyticsUID})
+	return &runtime.StorageWrite{
+		Collection:      storageCollectionSystem,
+		Key:             storageKeyAnalyticsUID,
+		UserID:          userID,
+		Value:           string(val),
+		PermissionRead:  0,
+		PermissionWrite: 0,
+		Version:         "*",
+	}
+}
+
+func readAnalyticsUIDFromStorage(ctx context.Context, nk runtime.NakamaModule, userID string) string {
+	objs, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
+		Collection: storageCollectionSystem,
+		Key:        storageKeyAnalyticsUID,
+		UserID:     userID,
+	}})
+	if err != nil || len(objs) == 0 {
+		return ""
+	}
+	var rec analyticsUIDRecord
+	if json.Unmarshal([]byte(objs[0].Value), &rec) == nil {
+		return rec.AnalyticsUID
+	}
+	return ""
+}
+
+// EnsureAnalyticsUID returns the user's severed analytics_uid from server-only OCC storage
+// (backfilling legacy users.metadata values on first read) and caches it in memory.
+func EnsureAnalyticsUID(ctx context.Context, _ *sql.DB, nk runtime.NakamaModule, logger runtime.Logger, userID string) string {
+	if isUnmappedAnalyticsActor(userID) {
+		return userID
+	}
+	if cached, ok := analyticsUIDCache.Load(userID); ok {
+		return cached
+	}
+	if nk == nil {
+		return anonymizedDeletedID(userID)
+	}
+
+	if uid := readAnalyticsUIDFromStorage(ctx, nk, userID); uid != "" {
+		analyticsUIDCache.Store(userID, uid)
+		return uid
+	}
+
+	account, err := nk.AccountGetId(ctx, userID)
+	if err != nil || account == nil || account.User == nil {
+		return anonymizedDeletedID(userID)
+	}
+
+	// Preserve existing cohorts by adopting legacy users.metadata["analytics_uid"] before minting fresh.
+	uid := ""
+	var meta map[string]interface{}
+	if json.Unmarshal([]byte(account.User.Metadata), &meta) == nil {
+		if legacyUID, ok := meta[metaKeyAnalyticsUID].(string); ok {
+			uid = legacyUID
+		}
+	}
+	if uid == "" {
+		uid = newUUIDv4()
+	}
+
+	if _, writeErr := nk.StorageWrite(ctx, []*runtime.StorageWrite{buildAnalyticsUIDWrite(userID, uid)}); writeErr != nil {
+		if winner := readAnalyticsUIDFromStorage(ctx, nk, userID); winner != "" {
+			uid = winner
+		} else if logger != nil {
+			logger.Warn("EnsureAnalyticsUID OCC write failed: %v", writeErr)
+		}
+	}
+
+	analyticsUIDCache.Store(userID, uid)
+	return uid
+}
+
+// ResolveAnalyticsUID returns the severed telemetry identity for userID without hitting storage on warm sessions.
+func ResolveAnalyticsUID(userID string) string {
+	if isUnmappedAnalyticsActor(userID) {
+		return userID
+	}
+	if cached, ok := analyticsUIDCache.Load(userID); ok {
+		return cached
+	}
+	return EnsureAnalyticsUID(context.Background(), nil, telemetryNK, nil, userID)
+}
 
 // Wire-protocol whitelist. Must match client-side TelemetryEventTypes.cs.
 var validEventTypes = map[string]bool{
@@ -62,14 +279,31 @@ type TelemetryBatch struct {
 	Events []TelemetryEvent `json:"events"`
 }
 
+// emitTelemetryRecord is the single wire-format choke point for all server and client telemetry logs.
+func emitTelemetryRecord(logger runtime.Logger, analyticsUID, eventType string, timestamp float64, rawPayload string, clockSkewed bool) {
+	scrubbed := scrubPayloadUserIDs(rawPayload)
+	if scrubbed == "" || !json.Valid([]byte(scrubbed)) {
+		scrubbed = "{}"
+	}
+	logger.WithField("payload", json.RawMessage(scrubbed)).
+		WithField("event_type", eventType).
+		WithField("timestamp", timestamp).
+		WithField("user_id", analyticsUID).
+		WithField("clock_skewed", clockSkewed).
+		Info("telemetry_event")
+}
+
 // Bypasses the client whitelist for secure, server-authoritative events (e.g. iap_purchase, match_completed).
 func EmitServerTelemetry(logger runtime.Logger, userID string, eventType string, payload interface{}) {
 	payloadBytes, _ := json.Marshal(payload)
-	logger.WithField("payload", string(payloadBytes)).
-		WithField("event_type", eventType).
-		WithField("timestamp", float64(time.Now().UnixMilli())/1000.0).
-		WithField("user_id", userID).
-		Info("telemetry_event")
+	emitTelemetryRecord(
+		logger,
+		ResolveAnalyticsUID(userID),
+		eventType,
+		float64(time.Now().UnixMilli())/1000.0,
+		string(payloadBytes),
+		false,
+	)
 }
 
 // Atomic batch processing: Prevents a single malformed event from dropping the entire batch of valid metrics.
@@ -85,18 +319,20 @@ func RpcSubmitTelemetry(ctx context.Context, logger runtime.Logger, db *sql.DB, 
 		return "", errors.ErrNoUserIdFound
 	}
 
+	analyticsUID := EnsureAnalyticsUID(ctx, db, nk, logger, userID)
+
 	for i := range batch.Events {
 		event := &batch.Events[i]
 		if err := validateTelemetryEvent(event); err != nil {
 			logger.Warn("Invalid telemetry event %s: %v", event.EventType, err)
 			continue
 		}
-		if err := processTelemetryEvent(ctx, logger, db, nk, userID, *event); err != nil {
+		if err := processTelemetryEventWithUID(ctx, logger, db, nk, userID, analyticsUID, *event); err != nil {
 			logger.Error("Failed to process telemetry event %s: %v", event.EventType, err)
 		}
 	}
 
-	logger.Info("Processed %d telemetry events for user %s", len(batch.Events), userID)
+	logger.Info("Processed %d telemetry events for analytics_uid %s", len(batch.Events), analyticsUID)
 	return `{"success": true}`, nil
 }
 
@@ -123,6 +359,42 @@ func validateTelemetryEvent(event *TelemetryEvent) error {
 }
 
 func processTelemetryEvent(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, userID string, event TelemetryEvent) error {
+	return processTelemetryEventWithUID(ctx, logger, db, nk, userID, EnsureAnalyticsUID(ctx, db, nk, logger, userID), event)
+}
+
+func scrubPayloadUserIDs(raw string) string {
+	hasKey := false
+	for _, k := range payloadUserIDKeys {
+		if strings.Contains(raw, k) {
+			hasKey = true
+			break
+		}
+	}
+	if !hasKey {
+		return raw
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return raw
+	}
+	mutated := false
+	for _, k := range payloadUserIDKeys {
+		if v, ok := m[k].(string); ok && !isUnmappedAnalyticsActor(v) {
+			m[k] = ResolveAnalyticsUID(v)
+			mutated = true
+		}
+	}
+	if !mutated {
+		return raw
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
+func processTelemetryEventWithUID(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, userID, analyticsUID string, event TelemetryEvent) error {
 	if event.EventType == "session_start" {
 		var startPayload struct {
 			AttributionToken string `json:"attribution_token"`
@@ -132,12 +404,6 @@ func processTelemetryEvent(ctx context.Context, logger runtime.Logger, db *sql.D
 		}
 	}
 
-	// We format it as a structured log line that Vector can easily parse
-	logger.WithField("payload", json.RawMessage(event.Data)).
-		WithField("event_type", event.EventType).
-		WithField("timestamp", event.Timestamp).
-		WithField("user_id", userID).
-		WithField("clock_skewed", event.ClockSkewed).
-		Info("telemetry_event")
+	emitTelemetryRecord(logger, analyticsUID, event.EventType, event.Timestamp, event.Data, event.ClockSkewed)
 	return nil
 }

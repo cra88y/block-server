@@ -257,15 +257,22 @@ func TestLogCriticalAlertEmitsServerErrorTelemetry(t *testing.T) {
 				t.Fatalf("expected server_error event_type, got %v", e.fields["event_type"])
 			}
 			gotUsers = append(gotUsers, e.fields["user_id"].(string))
-			gotMsgs = append(gotMsgs, e.fields["payload"].(string))
+			switch p := e.fields["payload"].(type) {
+			case string:
+				gotMsgs = append(gotMsgs, p)
+			case json.RawMessage:
+				gotMsgs = append(gotMsgs, string(p))
+			default:
+				t.Fatalf("unexpected payload type %T", p)
+			}
 		}
 	}
 
 	if telemetryCount != 3 {
 		t.Fatalf("expected 3 telemetry_event emissions, got %d", telemetryCount)
 	}
-	if gotUsers[0] != "ctx-uid-1" || gotUsers[1] != "webhook-uid-2" || gotUsers[2] != "system" {
-		t.Fatalf("unexpected user_id resolution order: %v", gotUsers)
+	if gotUsers[0] != anonymizedDeletedID("ctx-uid-1") || gotUsers[1] != anonymizedDeletedID("webhook-uid-2") || gotUsers[2] != analyticsSystemActor {
+		t.Fatalf("unexpected severed user_id resolution order: %v", gotUsers)
 	}
 	if !strings.Contains(gotMsgs[0], `"message":"Commit failed: db lock"`) || !strings.Contains(gotMsgs[2], `"message":"Startup failed"`) {
 		t.Fatalf("unexpected telemetry payloads: %v", gotMsgs)

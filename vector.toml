@@ -34,13 +34,18 @@ source = '''
   }
   
   # payload can be a native JSON object (via json.RawMessage) or a stringified JSON string
+  raw_payload = {}
   if is_string(parsed.payload) {
-    .payload = parse_json(parsed.payload) ?? {}
+    raw_payload = parse_json(parsed.payload) ?? {}
   } else if is_object(parsed.payload) {
-    .payload = parsed.payload
-  } else {
-    .payload = {}
+    raw_payload = parsed.payload
   }
+
+  # Narrow to <object> before redact() so VRL static type checking guarantees <string | object | array>.
+  .payload = redact(object(raw_payload) ?? {}, filters: [
+    r'(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}',
+    r'(?:\+\d[\d\-\s\(\)]{6,}\d|\(?\d{3}\)?[\-\s.]\d{3}[\-\s.]\d{4})'
+  ])
   
   # Docker runtime fields are high-cardinality noise with zero analytical value; strip them to keep R2 objects lean
   del(.container_created_at)
@@ -144,7 +149,9 @@ source = '''
   }
 
   body = "msg :: " + msg + "\n"
-  body = body + "usr :: " + uid + "\n"
+  if event != "user_feedback" {
+    body = body + "usr :: " + uid + "\n"
+  }
   body = body + "env :: " + plat + " [" + app_ver + "]\n"
   body = body + "ctx :: " + state + " [" + overlay + "]\n"
   body = body + "trc :: " + trc
@@ -192,3 +199,20 @@ Content-Type = "application/json"
 
 [sinks.discord_webhook.batch]
 max_events = 1
+
+[[tests]]
+name = "scrub_feedback_pii_and_omit_discord_uid"
+  [[tests.inputs]]
+  insert_at = "parse_json"
+  type = "raw"
+  value = '{"msg":"telemetry_event","event_type":"user_feedback","timestamp":1730000000,"user_id":"11111111-1111-4111-8111-111111111111","clock_skewed":false,"payload":{"feedback_text":"Email me at alice@example.com or 555-867-5309","platform":"iOS","app_version":"1.0"}}'
+  [[tests.outputs]]
+  extract_from = "parse_json"
+    [[tests.outputs.conditions]]
+    type = "vrl"
+    source = '!contains(string!(.payload.feedback_text), "alice@example.com") && !contains(string!(.payload.feedback_text), "555-867-5309") && string!(.user_id) == "11111111-1111-4111-8111-111111111111"'
+  [[tests.outputs]]
+  extract_from = "format_discord"
+    [[tests.outputs.conditions]]
+    type = "vrl"
+    source = '!contains(string!(.embeds[0].description), "usr ::") && !contains(string!(.embeds[0].description), "alice@example.com")'

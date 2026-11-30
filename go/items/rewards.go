@@ -2,6 +2,7 @@ package items
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -424,9 +425,12 @@ func CommitPendingWrites(ctx context.Context, nk runtime.NakamaModule, logger ru
 
 	_, walletResults, err := nk.MultiUpdate(ctx, nil, pending.StorageWrites, nil, pending.WalletUpdates, true)
 	if err != nil {
-		LogCriticalAlert(ctx, logger, "MultiUpdate commit failed", err, map[string]interface{}{
-			"reason": "multi_update_failure",
-		})
+		var negErr *runtime.WalletNegativeError
+		if !stderrors.As(err, &negErr) {
+			LogCriticalAlert(ctx, logger, "MultiUpdate commit failed", err, map[string]interface{}{
+				"reason": "multi_update_failure",
+			})
+		}
 		return fmt.Errorf("atomic commit failed: %w", err)
 	}
 

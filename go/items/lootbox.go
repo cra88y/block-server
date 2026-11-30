@@ -111,19 +111,30 @@ func RpcOpenLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 	// Prepare all writes atomically
 	pending := NewPendingWrites()
 
-	// Currency rewards
-	if contents.Gold > 0 || contents.Gems > 0 || contents.Treats > 0 {
-		walletChanges := map[string]int64{
-			"gold":   int64(contents.Gold),
-			"gems":   int64(contents.Gems),
-			"treats": int64(contents.Treats),
+	// Currency rewards (base drops + duplicate item fallback refunds)
+	walletChanges := map[string]int64{
+		"gold":   int64(contents.Gold),
+		"gems":   int64(contents.Gems),
+		"treats": int64(contents.Treats),
+	}
+	for _, dup := range contents.Duplicates {
+		if dup.FallbackCurrency != "" && dup.FallbackAmount > 0 {
+			walletChanges[dup.FallbackCurrency] += int64(dup.FallbackAmount)
 		}
+	}
+	hasWalletDelta := false
+	for _, amt := range walletChanges {
+		if amt > 0 {
+			hasWalletDelta = true
+			break
+		}
+	}
+	if hasWalletDelta {
 		pending.AddWalletUpdateWithContext(userID, walletChanges, "lootbox_open", req.ID)
 	}
 
 	// Item rewards - prepare inventory writes using the Centralized Fulfillment Engine
 	mutator := NewInventoryMutator()
-	
 	typeToKey := map[string]string{
 		"background":  storageKeyBackground,
 		"piece_style": storageKeyPieceStyle,
@@ -142,11 +153,14 @@ func RpcOpenLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 	}
 
 	invPending, err := mutator.CompileWrites(ctx, nk, logger, userID)
-	if err == nil && invPending != nil {
+	if err != nil {
+		logger.Error("Failed to compile lootbox %s inventory writes: %v", req.ID, err)
+		return "", errors.ErrInternalError
+	}
+	if invPending != nil {
 		pending.Merge(invPending)
 	}
 
-	// Mark lootbox as opened
 	lootbox.Opened = true
 	lootboxValue, _ := json.Marshal(lootbox)
 	pending.AddStorageWrite(&runtime.StorageWrite{
@@ -159,17 +173,14 @@ func RpcOpenLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 		PermissionWrite: 0,
 	})
 
-	// Commit all writes atomically
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
 		logger.Error("Failed to commit lootbox open transaction: %v", err)
 		return "", errors.ErrLootboxOpenFailed
 	}
 
-	// Build unified RewardPayload
 	result := notify.NewRewardPayload("lootbox")
 	result.ReasonKey = "reward.lootbox.opened"
 
-	// Inventory from items
 	if len(contents.Items) > 0 {
 		items := make([]notify.ItemGrant, len(contents.Items))
 		for i, id := range contents.Items {
@@ -185,7 +196,7 @@ func RpcOpenLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 		result.DuplicateGrants = contents.Duplicates
 	}
 
-	// Wallet from base currency ONLY (duplicates are kept separate for client presentation)
+	// Wallet from base currency only; duplicate refunds stay in DuplicateGrants for UI ceremony separation.
 	if contents.Gold > 0 || contents.Gems > 0 || contents.Treats > 0 {
 		result.Wallet = &notify.WalletDelta{
 			Gold:   contents.Gold,
@@ -194,7 +205,6 @@ func RpcOpenLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 		}
 	}
 
-	// Tier for display
 	result.DisplayTier = lootbox.Tier
 
 	respBytes, err := json.Marshal(result)
@@ -202,14 +212,14 @@ func RpcOpenLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 		return "", errors.ErrMarshal
 	}
 
-	logger.Info("Lootbox %s opened for user %s: gold=%d, gems=%d, treats=%d, items=%d",
-		lootbox.ID, userID, contents.Gold, contents.Gems, contents.Treats, len(contents.Items))
+	logger.Info("Lootbox %s opened for actor %s: gold=%d, gems=%d, treats=%d, items=%d",
+		lootbox.ID, ResolveAnalyticsUID(userID), walletChanges["gold"], walletChanges["gems"], walletChanges["treats"], len(contents.Items))
 
 	telemetryData, _ := json.Marshal(map[string]interface{}{
 		"action":        "open_lootbox",
 		"lootbox_tier":  lootbox.Tier,
-		"gold_granted":  contents.Gold,
-		"gems_granted":  contents.Gems,
+		"gold_granted":  walletChanges["gold"],
+		"gems_granted":  walletChanges["gems"],
 		"items_granted": len(contents.Items),
 	})
 	telemetryEvent := TelemetryEvent{

@@ -18,8 +18,11 @@ import (
 	"github.com/heroiclabs/nakama-common/runtime"
 )
 
-// Apple Root CA - G3 SHA-256 fingerprint (https://www.apple.com/certificateauthority/AppleRootCA-G3.cer).
-const appleRootCAG3Fingerprint = "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179"
+const (
+	appleRootCAG3Fingerprint = "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179"
+	appleNotificationRefund  = "REFUND"
+	revokeReasonAppleS2S     = "apple_s2s_refund"
+)
 
 type appleJWSHeader struct {
 	Alg string   `json:"alg"`
@@ -120,7 +123,7 @@ func verifyAppleJWSWithRoot(jws string, expectedRootFP string, verifyTime time.T
 // Registered in main.go via initializer.RegisterRpc (requires ?http_key=...&unwrap; client user sessions are rejected).
 func HandleAppleS2SWebhook(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 	return handleAppleS2SWebhook(ctx, logger, payload, verifyAppleJWS, func(userID, origTxID string) error {
-		return RevokeIAPPurchaseInternal(ctx, logger, db, nk, userID, origTxID, "apple_s2s_refund")
+		return RevokeIAPPurchaseInternal(ctx, logger, db, nk, userID, origTxID, revokeReasonAppleS2S)
 	})
 }
 
@@ -158,7 +161,7 @@ func handleAppleS2SWebhook(
 		return "", runtime.NewError("invalid JWS signature", 3)
 	}
 
-	if notification.NotificationType != "REFUND" {
+	if notification.NotificationType != appleNotificationRefund {
 		return `{"success":true}`, nil
 	}
 
@@ -186,6 +189,6 @@ func handleAppleS2SWebhook(
 		return "", err
 	}
 
-	logger.Info("Processed Apple S2S Refund for origTx=%s user=%s", txInfo.OriginalTransactionId, txInfo.AppAccountToken)
+	logger.Info("Processed Apple S2S Refund for origTx=%s actor=%s", txInfo.OriginalTransactionId, ResolveAnalyticsUID(txInfo.AppAccountToken))
 	return `{"success":true}`, nil
 }

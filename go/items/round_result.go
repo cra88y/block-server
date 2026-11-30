@@ -112,16 +112,17 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Grant 0 if daily exchanges are exhausted.
 	var dj DailyJourney
 	var djObj *api.StorageObject
+	var djErr error
 
 	if tokensGranted > 0 {
-		dj, djObj, err = getDailyJourneyState(ctx, logger, nk)
-		if err == nil {
+		dj, djObj, djErr = getDailyJourneyState(ctx, logger, nk)
+		if djErr == nil {
 			if dj.ExchangesLeft <= 0 {
 				tokensGranted = 0
 				logger.Info("User %s has no exchanges left — round %d grants 0 tokens", userID, req.RoundNumber)
 			}
 		} else {
-			logger.Warn("Could not read daily journey: %v", err)
+			logger.Warn("Could not read daily journey: %v", djErr)
 		}
 	}
 
@@ -155,10 +156,10 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 		PermissionRead:  0,
 		PermissionWrite: 0,
 	})
-	if tokensGranted > 0 && err == nil {
+	if tokensGranted > 0 && djErr == nil {
 		dj.RoundTokens += tokensGranted
 		djBytes, _ := json.Marshal(dj)
-		
+
 		version := ""
 		if djObj != nil {
 			version = djObj.GetVersion()
@@ -177,14 +178,14 @@ func RpcReportRoundResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
 		LogCriticalAlert(ctx, logger, "Commit failed for user round result", err, map[string]interface{}{
-			"userID": userID,
+			"actor":       ResolveAnalyticsUID(userID),
 			"roundNumber": req.RoundNumber,
 		})
 		return "", errors.ErrRoundCommit
 	}
 
-	logger.Info("Banked %d tokens for user %s match %s round %d (won=%v, solo=%v)",
-		tokensGranted, userID, req.MatchID, req.RoundNumber, req.PlayerWon, isSolo)
+	logger.Info("Banked %d tokens for actor %s match %s round %d (won=%v, solo=%v)",
+		tokensGranted, ResolveAnalyticsUID(userID), req.MatchID, req.RoundNumber, req.PlayerWon, isSolo)
 
 	return marshalRoundResponse(ctx, nk, logger, userID, tokensGranted, true)
 }

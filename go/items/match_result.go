@@ -19,7 +19,36 @@ const (
 	storageKeyCurrentMatch       = "current"
 	storageCollectionSettlement  = "match_settlement"
 	systemUserID                 = "00000000-0000-0000-0000-000000000000"
+	matchNotifyMaxWorkers    = 256
+	matchTelemetryMaxWorkers = 64
+	matchAsyncTaskTimeout    = 3 * time.Second
 )
+
+// Isolate critical notifications/stats from telemetry bursts with zero RPC-thread blocking.
+var (
+	matchNotifySem    = make(chan struct{}, matchNotifyMaxWorkers)
+	matchTelemetrySem = make(chan struct{}, matchTelemetryMaxWorkers)
+)
+
+func runMatchAsync(isCritical bool, fn func(ctx context.Context)) {
+	sem := matchTelemetrySem
+	if isCritical {
+		sem = matchNotifySem
+	}
+
+	select {
+	case sem <- struct{}{}:
+	default:
+		return
+	}
+
+	go func() {
+		defer func() { <-sem }()
+		asyncCtx, cancel := context.WithTimeout(context.Background(), matchAsyncTaskTimeout)
+		defer cancel()
+		fn(asyncCtx)
+	}()
+}
 
 type MatchSettlement struct {
 	MatchID    string             `json:"match_id"`
@@ -293,11 +322,12 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 				staleNote := notify.NewRewardPayload("match")
 				staleNote.Meta = &notify.RewardMeta{ErrorCode: errorCodeStaleMatch}
 				staleNote.ReasonKey = "reward.match.stale_resolved"
-				go func(oppID string) {
-					if sendErr := notify.SendReward(context.Background(), nk, oppID, staleNote); sendErr != nil {
+				oppID := activeMatch.OpponentID
+				runMatchAsync(true, func(asyncCtx context.Context) {
+					if sendErr := notify.SendReward(asyncCtx, nk, oppID, staleNote); sendErr != nil {
 						logger.Warn("Failed to send stale-match notification to opponent %s: %v", oppID, sendErr)
 					}
-				}(activeMatch.OpponentID)
+				})
 			}
 
 			clearActiveMatch(ctx, nk, logger, userID)
@@ -355,11 +385,12 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 			opponentNote.ReasonArgs = map[string]string{
 				"opponent_claimed_win": fmt.Sprintf("%v", req.Won),
 			}
-			go func(oppID string) {
-				if sendErr := notify.SendReward(context.Background(), nk, oppID, opponentNote); sendErr != nil {
+			oppID := activeMatch.OpponentID
+			runMatchAsync(true, func(asyncCtx context.Context) {
+				if sendErr := notify.SendReward(asyncCtx, nk, oppID, opponentNote); sendErr != nil {
 					logger.Warn("Failed to send opponent-submitted notification to %s: %v", oppID, sendErr)
 				}
-			}(activeMatch.OpponentID)
+			})
 		}
 
 	case ConsensusResultResolved:
@@ -390,7 +421,9 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 			Timestamp: float64(time.Now().UnixNano()) / 1e9,
 			Data:      string(conflictData),
 		}
-		go processTelemetryEvent(context.Background(), logger, db, nk, userID, conflictEvent)
+		runMatchAsync(false, func(asyncCtx context.Context) {
+			_ = processTelemetryEvent(asyncCtx, logger, db, nk, userID, conflictEvent)
+		})
 
 	case ConsensusResultOk, ConsensusResultForfeitWin:
 		actualWon = req.Won
@@ -416,7 +449,10 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 				Timestamp: float64(time.Now().UnixNano()) / 1e9,
 				Data:      string(abandonData),
 			}
-			go processTelemetryEvent(context.Background(), logger, db, nk, activeMatch.OpponentID, abandonEvent)
+			oppID := activeMatch.OpponentID
+			runMatchAsync(false, func(asyncCtx context.Context) {
+				_ = processTelemetryEvent(asyncCtx, logger, db, nk, oppID, abandonEvent)
+			})
 		}
 	}
 
@@ -436,86 +472,82 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Process rewards atomically, then clean up active match
 	result, err := processMatchRewards(ctx, nk, logger, userID, &req, isSolo, activeMatch)
 	if err == nil && (consensusResult == ConsensusResultOk || consensusResult == ConsensusResultForfeitWin || isSolo) {
-		// Emit authoritative telemetry metric (match_completed) only upon terminal consensus or solo
-		go func() {
-			winnerID := activeMatch.OpponentID
-			loserID := userID
-			winnerScore := req.OpponentScore
-			loserScore := req.FinalScore
+		winnerID := activeMatch.OpponentID
+		loserID := userID
+		winnerScore := req.OpponentScore
+		loserScore := req.FinalScore
 
+		if actualWon {
+			winnerID = userID
+			loserID = activeMatch.OpponentID
+			winnerScore = req.FinalScore
+			loserScore = req.OpponentScore
+		}
+
+		gameMode := "1v1"
+		if isSolo {
+			loserID = "unknown"
+			gameMode = "solo"
+		}
+
+		metric := MatchCompletedTelemetry{
+			Type:              "MatchCompletedMetric",
+			MatchID:           req.MatchID,
+			WinnerID:          winnerID,
+			LoserID:           loserID,
+			WinnerScore:       winnerScore,
+			LoserScore:        loserScore,
+			DurationSeconds:   float64(req.MatchDurationSec),
+			GameMode:          gameMode,
+			RoundsWon:         req.RoundsWon,
+			RoundsLost:        req.RoundsLost,
+			AbilitiesCast:     req.AbilitiesCast,
+			APM:               req.APM,
+			PiecesPlaced:      req.PiecesPlaced,
+			TowerHeight:       req.TowerHeight,
+			OpponentForfeited: req.OpponentForfeited,
+			LocalClassID:      req.EquippedClassID,
+			LocalPetID:        req.EquippedPetID,
+		}
+
+		pv := extractProgressionVector(result)
+		metric.TokensBefore = pv.TokensBefore
+		metric.TokensAfter = pv.TokensAfter
+		metric.TokensGranted = pv.TokensGranted
+		metric.TokenThreshold = pv.TokenThreshold
+		metric.ExchangesLeft = pv.ExchangesLeft
+		metric.ExchangesMade = pv.ExchangesMade
+		metric.IsNearMiss = pv.IsNearMiss
+		metric.DailyMatches = pv.DailyMatches
+		metric.LootboxesEarned = pv.LootboxesEarned
+		metric.NewPlayerLevel = pv.NewPlayerLevel
+		if result != nil && result.Progression != nil {
+			metric.XpGranted = result.Progression.XpGranted
+		}
+
+		if !isSolo && oppClassID != nil {
+			metric.OpponentClassID = oppClassID
+			metric.OpponentPetID = oppPetID
 			if actualWon {
-				winnerID = userID
-				loserID = activeMatch.OpponentID
-				winnerScore = req.FinalScore
-				loserScore = req.OpponentScore
+				metric.WinnerClassID = &req.EquippedClassID
+				metric.LoserClassID = oppClassID
+			} else {
+				metric.WinnerClassID = oppClassID
+				metric.LoserClassID = &req.EquippedClassID
 			}
+		}
 
-			gameMode := "1v1"
-			if isSolo {
-				loserID = "unknown"
-				gameMode = "solo"
-			}
-
-			metric := MatchCompletedTelemetry{
-				Type:              "MatchCompletedMetric",
-				MatchID:           req.MatchID,
-				WinnerID:          winnerID,
-				LoserID:           loserID,
-				WinnerScore:       winnerScore,
-				LoserScore:        loserScore,
-				DurationSeconds:   float64(req.MatchDurationSec),
-				GameMode:          gameMode,
-				RoundsWon:         req.RoundsWon,
-				RoundsLost:        req.RoundsLost,
-				AbilitiesCast:     req.AbilitiesCast,
-				APM:               req.APM,
-				PiecesPlaced:      req.PiecesPlaced,
-				TowerHeight:       req.TowerHeight,
-				OpponentForfeited: req.OpponentForfeited,
-				LocalClassID:      req.EquippedClassID,
-				LocalPetID:        req.EquippedPetID,
-			}
-
-			pv := extractProgressionVector(result)
-			metric.TokensBefore = pv.TokensBefore
-			metric.TokensAfter = pv.TokensAfter
-			metric.TokensGranted = pv.TokensGranted
-			metric.TokenThreshold = pv.TokenThreshold
-			metric.ExchangesLeft = pv.ExchangesLeft
-			metric.ExchangesMade = pv.ExchangesMade
-			metric.IsNearMiss = pv.IsNearMiss
-			metric.DailyMatches = pv.DailyMatches
-			metric.LootboxesEarned = pv.LootboxesEarned
-			metric.NewPlayerLevel = pv.NewPlayerLevel
-			if result != nil && result.Progression != nil {
-				metric.XpGranted = result.Progression.XpGranted
-			}
-
-			// Only emit opponent/symmetric class analytics in 1v1 multiplayer when opponent loadout is verified
-			if !isSolo && oppClassID != nil {
-				metric.OpponentClassID = oppClassID
-				metric.OpponentPetID = oppPetID
-				if actualWon {
-					metric.WinnerClassID = &req.EquippedClassID
-					metric.LoserClassID = oppClassID
-				} else {
-					metric.WinnerClassID = oppClassID
-					metric.LoserClassID = &req.EquippedClassID
-				}
-			}
-
-			telemetryData, _ := json.Marshal(metric)
-
-			telemetryEvent := TelemetryEvent{
-				EventType: "match_completed",
-				Timestamp: float64(time.Now().UnixNano()) / 1e9,
-				Data:      string(telemetryData),
-			}
-
-			if telErr := processTelemetryEvent(context.Background(), logger, db, nk, userID, telemetryEvent); telErr != nil {
+		telemetryData, _ := json.Marshal(metric)
+		telemetryEvent := TelemetryEvent{
+			EventType: "match_completed",
+			Timestamp: float64(time.Now().UnixNano()) / 1e9,
+			Data:      string(telemetryData),
+		}
+		runMatchAsync(false, func(asyncCtx context.Context) {
+			if telErr := processTelemetryEvent(asyncCtx, logger, db, nk, userID, telemetryEvent); telErr != nil {
 				logger.Warn("Failed to record match_completed telemetry: %v", telErr)
 			}
-		}()
+		})
 	}
 
 	if err != nil {
@@ -555,19 +587,18 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 
 	// ASYNC: Update competitive stats (OCC-tolerant).
 	reqCopy := req
-	go func() {
-		bgCtx := context.Background()
-		statsWrite, err := PreparePlayerStatsUpdate(bgCtx, nk, userID, &reqCopy, isSolo, actualWon)
+	runMatchAsync(true, func(asyncCtx context.Context) {
+		statsWrite, err := PreparePlayerStatsUpdate(asyncCtx, nk, userID, &reqCopy, isSolo, actualWon)
 		if err != nil {
 			logger.Warn("Player stats prepare failed for user %s match %s: %v", userID, reqCopy.MatchID, err)
 			return
 		}
 		statsPending := NewPendingWrites()
 		statsPending.AddStorageWrite(statsWrite)
-		if err := CommitPendingWrites(bgCtx, nk, logger, statsPending); err != nil {
+		if err := CommitPendingWrites(asyncCtx, nk, logger, statsPending); err != nil {
 			logger.Warn("Player stats commit failed for user %s match %s (OCC or transient): %v", userID, reqCopy.MatchID, err)
 		}
-	}()
+	})
 
 	respBytes, err := json.Marshal(result)
 	if err != nil {
@@ -1247,7 +1278,10 @@ func preparePlayerXP(ctx context.Context, nk runtime.NakamaModule, logger runtim
 			pending.Merge(levelRewards)
 		}
 		invPending, err := mutator.CompileWrites(ctx, nk, logger, userID)
-		if err == nil && invPending != nil {
+		if err != nil {
+			return 0, nil, err
+		}
+		if invPending != nil {
 			pending.Merge(invPending)
 		}
 	}
