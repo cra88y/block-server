@@ -187,6 +187,7 @@ func validateRewardConfig() error {
 	if eco := GetEconomyConfig(); eco != nil && eco.DailyMatchesWarmupLootboxTier != "" {
 		tier("economy.daily_matches_warmup_lootbox_tier", eco.DailyMatchesWarmupLootboxTier)
 	}
+	tier("token exchange", tokenExchangeLootboxTier)
 
 	type character struct {
 		where                              string

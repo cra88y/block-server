@@ -30,7 +30,7 @@ var (
 	matchTelemetrySem = make(chan struct{}, matchTelemetryMaxWorkers)
 )
 
-func runMatchAsync(isCritical bool, fn func(ctx context.Context)) {
+func runMatchAsync(logger runtime.Logger, isCritical bool, fn func(ctx context.Context)) {
 	sem := matchTelemetrySem
 	if isCritical {
 		sem = matchNotifySem
@@ -39,6 +39,7 @@ func runMatchAsync(isCritical bool, fn func(ctx context.Context)) {
 	select {
 	case sem <- struct{}{}:
 	default:
+		logger.Warn("Match async lane saturated, dropped task (critical=%v)", isCritical)
 		return
 	}
 
@@ -334,7 +335,7 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 				staleNote.Meta = &notify.RewardMeta{ErrorCode: errorCodeStaleMatch}
 				staleNote.ReasonKey = "reward.match.stale_resolved"
 				oppID := activeMatch.OpponentID
-				runMatchAsync(true, func(asyncCtx context.Context) {
+				runMatchAsync(logger, true, func(asyncCtx context.Context) {
 					if sendErr := notify.SendReward(asyncCtx, nk, oppID, staleNote); sendErr != nil {
 						logger.Warn("Failed to send stale-match notification to opponent %s: %v", oppID, sendErr)
 					}
@@ -396,7 +397,7 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 				"opponent_claimed_win": fmt.Sprintf("%v", req.Won),
 			}
 			oppID := activeMatch.OpponentID
-			runMatchAsync(true, func(asyncCtx context.Context) {
+			runMatchAsync(logger, true, func(asyncCtx context.Context) {
 				if sendErr := notify.SendReward(asyncCtx, nk, oppID, opponentNote); sendErr != nil {
 					logger.Warn("Failed to send opponent-submitted notification to %s: %v", oppID, sendErr)
 				}
@@ -431,7 +432,7 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 			Timestamp: float64(time.Now().UnixNano()) / 1e9,
 			Data:      string(conflictData),
 		}
-		runMatchAsync(false, func(asyncCtx context.Context) {
+		runMatchAsync(logger, false, func(asyncCtx context.Context) {
 			_ = processTelemetryEvent(asyncCtx, logger, db, nk, userID, conflictEvent)
 		})
 
@@ -460,7 +461,7 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 				Data:      string(abandonData),
 			}
 			oppID := activeMatch.OpponentID
-			runMatchAsync(false, func(asyncCtx context.Context) {
+			runMatchAsync(logger, false, func(asyncCtx context.Context) {
 				_ = processTelemetryEvent(asyncCtx, logger, db, nk, oppID, abandonEvent)
 			})
 		}
@@ -553,7 +554,7 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 			Timestamp: float64(time.Now().UnixNano()) / 1e9,
 			Data:      string(telemetryData),
 		}
-		runMatchAsync(false, func(asyncCtx context.Context) {
+		runMatchAsync(logger, false, func(asyncCtx context.Context) {
 			if telErr := processTelemetryEvent(asyncCtx, logger, db, nk, userID, telemetryEvent); telErr != nil {
 				logger.Warn("Failed to record match_completed telemetry: %v", telErr)
 			}
@@ -597,7 +598,7 @@ func RpcSubmitMatchResult(ctx context.Context, logger runtime.Logger, db *sql.DB
 
 	// ASYNC: Update competitive stats (OCC-tolerant).
 	reqCopy := req
-	runMatchAsync(true, func(asyncCtx context.Context) {
+	runMatchAsync(logger, true, func(asyncCtx context.Context) {
 		statsWrite, err := PreparePlayerStatsUpdate(asyncCtx, nk, userID, &reqCopy, isSolo, actualWon)
 		if err != nil {
 			logger.Warn("Player stats prepare failed for user %s match %s: %v", userID, reqCopy.MatchID, err)
@@ -1065,12 +1066,7 @@ func processMatchRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 
 		dj.ExchangesLeft--
 
-		tier := GetLootboxConfig().MatchLossTier
-		if req.Won {
-			tier = GetLootboxConfig().MatchWinTier
-		}
-
-		if lootbox, lootboxWrite, lboxErr := PrepareCreateLootbox(userID, tier); lboxErr == nil {
+		if lootbox, lootboxWrite, lboxErr := PrepareCreateLootbox(userID, tokenExchangeLootboxTier); lboxErr == nil {
 			pending.AddStorageWrite(lootboxWrite)
 			result.Lootboxes = append(result.Lootboxes, notify.LootboxGrant{
 				ID:     lootbox.ID,
@@ -1321,24 +1317,8 @@ func GetEconomyConfig() *EconomyConfig {
 	return economyConfig
 }
 
-// TODO move lootbox stuff out of here?
-// LootboxConfig holds lootbox tier configuration
-type LootboxConfig struct {
-	MatchWinTier  string `json:"match_win_tier"`
-	MatchLossTier string `json:"match_loss_tier"`
-}
-
-var lootboxConfig *LootboxConfig
-
-func GetLootboxConfig() *LootboxConfig {
-	if lootboxConfig == nil {
-		lootboxConfig = &LootboxConfig{
-			MatchWinTier:  "standard",
-			MatchLossTier: "standard",
-		}
-	}
-	return lootboxConfig
-}
+// Every token exchange pays the same box, win or lose; the tier's contents are what config tunes.
+const tokenExchangeLootboxTier = "standard"
 
 // PrepareCreateLootbox prepares a lootbox creation without committing.
 // Returns the lootbox and the storage write to be committed later.

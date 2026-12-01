@@ -574,7 +574,7 @@ func TestRunMatchAsyncBackpressureAndTimeout(t *testing.T) {
 	}()
 	telemetryRan := false
 	start := time.Now()
-	runMatchAsync(false, func(_ context.Context) {
+	runMatchAsync(&stubLogger{}, false, func(_ context.Context) {
 		telemetryRan = true
 	})
 	if telemetryRan || time.Since(start) > 50*time.Millisecond {
@@ -583,7 +583,7 @@ func TestRunMatchAsyncBackpressureAndTimeout(t *testing.T) {
 
 	// 2. Verify critical lane executes cleanly even while telemetry lane is 100% saturated.
 	done := make(chan bool, 1)
-	runMatchAsync(true, func(asyncCtx context.Context) {
+	runMatchAsync(&stubLogger{}, true, func(asyncCtx context.Context) {
 		_, hasDeadline := asyncCtx.Deadline()
 		done <- hasDeadline
 	})
