@@ -399,7 +399,7 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 
 	// Checked after the item resolves, so a request_id reused across SKUs is rejected.
 	if req.RequestId != "" {
-		if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+		if entry := findCommittedPurchase(ctx, nk, userID, req.RequestId); entry != nil {
 			if entry.ItemId != resolvedID {
 				return "", errors.ErrInvalidInput
 			}
@@ -486,7 +486,7 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 			return "", errors.ErrInsufficientGold
 		}
 		if req.RequestId != "" {
-			if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+			if entry := findCommittedPurchase(ctx, nk, userID, req.RequestId); entry != nil {
 				if entry.ItemId != resolvedID {
 					return "", errors.ErrInvalidInput
 				}
@@ -533,7 +533,7 @@ func RpcPurchaseLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, 
 
 	expectedItemID := req.Tier + "_lootbox"
 	if req.RequestId != "" {
-		if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+		if entry := findCommittedPurchase(ctx, nk, userID, req.RequestId); entry != nil {
 			if entry.ItemId != expectedItemID || entry.Lootbox == nil {
 				return "", errors.ErrInvalidInput
 			}
@@ -589,7 +589,7 @@ func RpcPurchaseLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, 
 			return "", errors.ErrInsufficientGems
 		}
 		if req.RequestId != "" {
-			if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
+			if entry := findCommittedPurchase(ctx, nk, userID, req.RequestId); entry != nil {
 				if entry.ItemId != expectedItemID || entry.Lootbox == nil {
 					return "", errors.ErrInvalidInput
 				}
@@ -714,7 +714,7 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	// Absolute idempotency: check prior grant status before attempting an OCC insert lock.
 	// - "validated": already granted; short-circuit with success so StoreKit finishes cleanly.
 	// - "revoked": refunded/clawed back; ErrIAPRejected so the client finishes instead of retrying forever.
-	if respStr, retErr, handled := checkExistingIAPGrant(ctx, nk, logger, userID, verifiedOrigTxId, logPrefix); handled {
+	if respStr, handled, retErr := replayIAPGrant(ctx, nk, logger, userID, verifiedOrigTxId, logPrefix); handled {
 		return respStr, retErr
 	}
 
@@ -784,7 +784,7 @@ func RpcValidateIAPReceipt(ctx context.Context, logger runtime.Logger, db *sql.D
 	})
 
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
-		if respStr, retErr, handled := checkExistingIAPGrant(ctx, nk, logger, userID, verifiedOrigTxId, logPrefix); handled {
+		if respStr, handled, retErr := replayIAPGrant(ctx, nk, logger, userID, verifiedOrigTxId, logPrefix); handled {
 			return respStr, retErr
 		}
 		LogCriticalAlert(ctx, logger, fmt.Sprintf("%s Failed to commit atomic IAP grant", logPrefix), err, map[string]interface{}{
@@ -951,36 +951,38 @@ func rejectIAP(logger runtime.Logger, userID, productID, reason string, err erro
 	return err
 }
 
-// checkExistingIAPGrant replays an already committed validated or revoked IAP grant cleanly.
-func checkExistingIAPGrant(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger, userID, origTxID, logPrefix string) (string, error, bool) {
+// replayIAPGrant answers a retried validation from the grant already committed for origTxID, so StoreKit
+// redelivery never grants twice. handled is false when nothing is committed and validation must proceed.
+func replayIAPGrant(ctx context.Context, nk runtime.NakamaModule, logger runtime.Logger, userID, origTxID, logPrefix string) (response string, handled bool, err error) {
 	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
 		Collection: StorageCollectionIAPPurchases,
 		Key:        origTxID,
 		UserID:     userID,
 	}})
 	if err != nil || len(objects) == 0 {
-		return "", nil, false
+		return "", false, nil
 	}
 
 	var existing IAPPurchaseGrant
 	if jsonErr := json.Unmarshal([]byte(objects[0].Value), &existing); jsonErr != nil {
-		return "", nil, false
+		return "", false, nil
 	}
 
 	switch existing.Status {
 	case IAPStatusValidated:
 		logger.Info("%s Dedup hit — returning success (Already granted)", logPrefix)
-		return `{"success":true}`, nil, true
+		return `{"success":true}`, true, nil
 	case IAPStatusRevoked:
 		logger.Warn("%s Grant already revoked — returning deterministic rejection", logPrefix)
-		return "", errors.ErrIAPRejected, true
+		return "", true, errors.ErrIAPRejected
 	default:
-		return "", nil, false
+		return "", false, nil
 	}
 }
 
-// checkPurchaseLogEntry reads a previously committed purchase log entry from storage.
-func checkPurchaseLogEntry(ctx context.Context, nk runtime.NakamaModule, userID, requestId string) *PurchaseLogEntry {
+// findCommittedPurchase returns the successful purchase already committed for requestId, so a retried
+// request replays its result instead of charging again; nil means none was committed.
+func findCommittedPurchase(ctx context.Context, nk runtime.NakamaModule, userID, requestId string) *PurchaseLogEntry {
 	objects, err := nk.StorageRead(ctx, []*runtime.StorageRead{{
 		Collection: storageCollectionShopHistory,
 		Key:        requestId,

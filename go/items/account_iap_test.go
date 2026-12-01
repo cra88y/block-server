@@ -423,7 +423,7 @@ func TestRpcPurchaseLootboxOCCIdempotency(t *testing.T) {
 	}
 	respRace, err := RpcPurchaseLootbox(ctx, &stubLogger{}, nil, nk, racePayload)
 	if err != nil {
-		t.Fatalf("expected OCC race replay to succeed via checkPurchaseLogEntry, got %v", err)
+		t.Fatalf("expected OCC race replay to succeed via findCommittedPurchase, got %v", err)
 	}
 	if respRace != resp1 {
 		t.Fatalf("expected OCC race fallback to return committed lootbox %s, got %s", resp1, respRace)
