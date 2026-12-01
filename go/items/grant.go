@@ -148,6 +148,8 @@ func validateRewardConfig() error {
 		for _, r := range p.Rewards {
 			if err := validateReward(r); err != nil {
 				fail("iap %s: %w", p.ProductID, err)
+			} else if _, isItem := NormalizeItemCategory(r.Type); isItem && p.Active() {
+				item("iap "+p.ProductID, r.Type, r.ItemID)
 			}
 		}
 	}

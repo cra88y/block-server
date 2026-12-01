@@ -111,7 +111,6 @@ func RpcOpenLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 	// Prepare all writes atomically
 	pending := NewPendingWrites()
 
-	// Currency rewards (base drops + duplicate item fallback refunds)
 	walletChanges := map[string]int64{
 		"gold":   int64(contents.Gold),
 		"gems":   int64(contents.Gems),

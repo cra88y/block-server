@@ -53,7 +53,6 @@ func RpcSendGameInvite(
 		return "", blockerrors.ErrInvalidInput // can't invite yourself
 	}
 
-	// ── Batch resolve target existence + sender display name ─────────────────
 	users, err := nk.UsersGetId(ctx, []string{req.TargetUserID, senderID}, nil)
 	targetFound := false
 	senderName := senderID

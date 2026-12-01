@@ -397,7 +397,7 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 		return "", errors.ErrItemNotFound
 	}
 
-	// ── Idempotency check (after resolving item so cross-SKU request_id reuse is rejected) ─
+	// Checked after the item resolves, so a request_id reused across SKUs is rejected.
 	if req.RequestId != "" {
 		if entry := checkPurchaseLogEntry(ctx, nk, userID, req.RequestId); entry != nil {
 			if entry.ItemId != resolvedID {
@@ -477,7 +477,6 @@ func RpcPurchaseShopItem(ctx context.Context, logger runtime.Logger, db *sql.DB,
 		pending.AddStorageWrite(logWrite)
 	}
 
-	// Commit atomically
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
 		var negErr *runtime.WalletNegativeError
 		if stderrors.As(err, &negErr) {
@@ -584,7 +583,6 @@ func RpcPurchaseLootbox(ctx context.Context, logger runtime.Logger, db *sql.DB, 
 		pending.AddStorageWrite(logWrite)
 	}
 
-	// Commit atomically
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
 		var negErr *runtime.WalletNegativeError
 		if stderrors.As(err, &negErr) {

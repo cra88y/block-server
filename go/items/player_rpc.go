@@ -1323,7 +1323,6 @@ func RpcClaimAllProgressionRewards(ctx context.Context, logger runtime.Logger, d
 		pending.Payload.Progression.UpdatedTierStates = updatedTierStates
 	}
 
-	// Commit atomically
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
 		logger.Error("Failed to commit claim all rewards: %v", err)
 		return "", errors.ErrTransactionFailed

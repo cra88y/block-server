@@ -1115,7 +1115,6 @@ func processMatchRewards(ctx context.Context, nk runtime.NakamaModule, logger ru
 		})
 	}
 
-	// --- Phase 2: Atomic commit (XP + tokens + exchange + lootbox + settled lock) ---
 	if err := CommitPendingWrites(ctx, nk, logger, pending); err != nil {
 		logger.Error("Match result commit failed: %v", err)
 		return nil, errors.ErrMatchRewardCommit
